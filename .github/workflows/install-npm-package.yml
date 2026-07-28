@@ -1,20 +1,29 @@
-name: Install npm package into repo folder
+name: Install npm dependencies in repo folder
 
 on:
   workflow_dispatch:
     inputs:
-      package_name:
-        description: npm package to install
+      build_image:
+        description: GitHub Actions runner image
         required: true
-        default: lodash
-      package_version:
-        description: Optional version (for example 4.17.21)
-        required: false
-        default: ""
+        type: choice
+        default: macos-latest
+        options:
+          - ubuntu-latest
+          - ubuntu-22.04
+          - macos-latest
+          - macos-13
+          - macos-14
+          - windows-latest
+          - windows-2022
+      target_branch:
+        description: Branch name to create and push to
+        required: true
+        default: npm-install-deps
 
 jobs:
   install-and-commit:
-    runs-on: macos-latest
+    runs-on: ${{ github.event.inputs.build_image }}
     permissions:
       contents: write
 
@@ -29,6 +38,19 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Create target branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch_name="${{ github.event.inputs.target_branch }}"
+          base_branch="${{ github.event.repository.default_branch }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin "$base_branch"
+          git checkout -B "$branch_name" "origin/$base_branch"
 
       - name: Install dependencies in environment/repo
         shell: bash
@@ -49,27 +71,28 @@ jobs:
           cd "$target_dir"
           npm install --ignore-scripts
 
-      - name: Commit node_modules
+      - name: Commit node_modules and push branch
         shell: bash
         run: |
           set -euo pipefail
           target_dir="$GITHUB_WORKSPACE/environment/repo"
-          cd "$target_dir"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          if [ ! -d node_modules ]; then
+          if [ ! -d "$target_dir/node_modules" ]; then
             echo "node_modules was not created."
             exit 1
           fi
 
-          git add -f node_modules
+          git -C "$target_dir" config user.name "github-actions[bot]"
+          git -C "$target_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git diff --cached --quiet; then
+          git -C "$target_dir" add -f node_modules
+
+          if git -C "$target_dir" diff --cached --quiet; then
             echo "No changes to commit."
             exit 0
           fi
 
-          git commit -m "chore: add node_modules for ${{ github.event.inputs.package_name }}"
-          git push origin HEAD:main
+          git -C "$target_dir" commit -m "chore: install npm dependencies"
+          git add environment/repo
+          git commit -m "chore: update environment/repo submodule state"
+          git push origin "HEAD:${{ github.event.inputs.target_branch }}"
