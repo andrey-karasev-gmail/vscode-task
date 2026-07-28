@@ -1,0 +1,3147 @@
+diff --git a/src/vs/platform/agentHost/common/agentHostCheckpointService.ts b/src/vs/platform/agentHost/common/agentHostCheckpointService.ts
+index 1db6aaf25d0..f9777d30f32 100644
+--- a/src/vs/platform/agentHost/common/agentHostCheckpointService.ts
++++ b/src/vs/platform/agentHost/common/agentHostCheckpointService.ts
+@@ -78,6 +78,14 @@ export interface IAgentHostCheckpointService {
+ 	 */
+ 	getTurnCheckpointPair(sessionUri: URI, turnId: string): Promise<{ parent: string; current: string } | undefined>;
+ 
++	/**
++	 * Returns the session's baseline checkpoint ref, or `undefined` when
++	 * the baseline was never captured (non-git-backed session, or capture
++	 * failed). Used by the changeset service to resolve compare-turns
++	 * URIs whose `originalTurnId` is the `BASELINE_TURN_ID` sentinel.
++	 */
++	getBaselineCheckpointRef(sessionUri: URI): Promise<string | undefined>;
++
+ 	/**
+ 	 * Deletes every checkpoint ref this service created for the session
+ 	 * (baseline + all turn refs), reading the precise list from the
+@@ -101,5 +109,6 @@ export const NULL_CHECKPOINT_SERVICE: IAgentHostCheckpointService = {
+ 	captureBaseline: async () => undefined,
+ 	captureTurnCheckpoint: async () => undefined,
+ 	getTurnCheckpointPair: async () => undefined,
++	getBaselineCheckpointRef: async () => undefined,
+ 	disposeSessionData: async () => { },
+ };
+diff --git a/src/vs/platform/agentHost/common/changesetUri.ts b/src/vs/platform/agentHost/common/changesetUri.ts
+index 679e78963d4..bbf622c54d8 100644
+--- a/src/vs/platform/agentHost/common/changesetUri.ts
++++ b/src/vs/platform/agentHost/common/changesetUri.ts
+@@ -48,6 +48,20 @@ const COMPARE_ORIGINAL_TEMPLATE_VARIABLE = '{originalTurnId}';
+ /** Template variable name for the modified turn in the compare-turns URI template. */
+ const COMPARE_MODIFIED_TEMPLATE_VARIABLE = '{modifiedTurnId}';
+ 
++/**
++ * Reserved id used in place of an `originalTurnId` to mean "the
++ * session's baseline checkpoint" (captured before the first turn).
++ *
++ * Compare-turns URIs of the form
++ * `<sessionUri>/changeset/compare/baseline/<modifiedTurnId>` ask the
++ * server to diff from the baseline ref (stored in session metadata
++ * under `META_CHECKPOINT_BASE_REF`) to `modifiedTurnId`'s checkpoint.
++ * The sentinel is only valid on the `original` side; using it as a
++ * `modifiedTurnId` or as a `turnId` for a per-turn changeset URI is
++ * rejected by the corresponding builders.
++ */
++export const BASELINE_TURN_ID = 'baseline';
++
+ /** Localized human-readable label for the session-wide changeset entry. */
+ export const sessionChangesetLabel = (): string => localize('branchChangeset.label', "Branch Changes");
+ 
+@@ -113,6 +127,9 @@ export function buildTurnChangesetUri(sessionUri: URI, turnId: string): URI {
+ 	if (!turnId || turnId.includes('/')) {
+ 		throw new Error(`buildTurnChangesetUri: turnId must be non-empty and not contain '/' (got ${JSON.stringify(turnId)})`);
+ 	}
++	if (turnId === BASELINE_TURN_ID) {
++		throw new Error(`buildTurnChangesetUri: '${BASELINE_TURN_ID}' is reserved for the original side of compare-turns URIs`);
++	}
+ 	return `${sessionUri}${CHANGESET_PATH_SEGMENT}${TURN_CHANGESET_PREFIX}${turnId}`;
+ }
+ 
+@@ -130,6 +147,10 @@ export function buildCompareTurnsChangesetUriTemplate(sessionUri: URI): URI {
+  * Returns the subscribable URI for the compare-turns changeset between
+  * `originalTurnId` (the "from" endpoint) and `modifiedTurnId` (the "to"
+  * endpoint). Diff direction is `originalTurnId → modifiedTurnId`.
++ *
++ * Pass {@link BASELINE_TURN_ID} as `originalTurnId` to diff from the
++ * session's baseline checkpoint. The sentinel is not accepted on the
++ * `modified` side.
+  */
+ export function buildCompareTurnsChangesetUri(sessionUri: URI, originalTurnId: string, modifiedTurnId: string): URI {
+ 	if (!originalTurnId || originalTurnId.includes('/')) {
+@@ -138,6 +159,9 @@ export function buildCompareTurnsChangesetUri(sessionUri: URI, originalTurnId: s
+ 	if (!modifiedTurnId || modifiedTurnId.includes('/')) {
+ 		throw new Error(`buildCompareTurnsChangesetUri: modifiedTurnId must be non-empty and not contain '/' (got ${JSON.stringify(modifiedTurnId)})`);
+ 	}
++	if (modifiedTurnId === BASELINE_TURN_ID) {
++		throw new Error(`buildCompareTurnsChangesetUri: '${BASELINE_TURN_ID}' is only valid as originalTurnId`);
++	}
+ 	return `${sessionUri}${CHANGESET_PATH_SEGMENT}${COMPARE_CHANGESET_PREFIX}${originalTurnId}/${modifiedTurnId}`;
+ }
+ 
+diff --git a/src/vs/platform/agentHost/node/agentHostChangesetService.ts b/src/vs/platform/agentHost/node/agentHostChangesetService.ts
+index 4fc458a3262..e5c4237487d 100644
+--- a/src/vs/platform/agentHost/node/agentHostChangesetService.ts
++++ b/src/vs/platform/agentHost/node/agentHostChangesetService.ts
+@@ -10,6 +10,7 @@ import { URI } from '../../../base/common/uri.js';
+ import { createDecorator } from '../../instantiation/common/instantiation.js';
+ import { ILogService } from '../../log/common/log.js';
+ import {
++	BASELINE_TURN_ID,
+ 	buildCompareTurnsChangesetUri,
+ 	buildSessionChangesetUri,
+ 	buildTurnChangesetUri,
+@@ -491,18 +492,21 @@ export class AgentHostChangesetService extends Disposable implements IAgentHostC
+ 		}
+ 		try {
+ 			const sessionUri = URI.parse(session);
+-			const [originalPair, modifiedPair] = await Promise.all([
+-				this._checkpointService.getTurnCheckpointPair(sessionUri, originalTurnId),
++			const originalIsBaseline = originalTurnId === BASELINE_TURN_ID;
++			const [originalCurrentRef, modifiedPair] = await Promise.all([
++				originalIsBaseline
++					? this._checkpointService.getBaselineCheckpointRef(sessionUri)
++					: this._checkpointService.getTurnCheckpointPair(sessionUri, originalTurnId).then(p => p?.current),
+ 				this._checkpointService.getTurnCheckpointPair(sessionUri, modifiedTurnId),
+ 			]);
+-			if (!originalPair || !modifiedPair) {
++			if (!originalCurrentRef || !modifiedPair) {
+ 				// One of the turns has no checkpoint — either it's an
+ 				// unknown id, the session isn't git-backed, or the
+ 				// baseline / capture failed. No edit-tracker fallback
+ 				// exists for between-two-turns comparisons.
+-				const missing = !originalPair && !modifiedPair
++				const missing = !originalCurrentRef && !modifiedPair
+ 					? 'both turns'
+-					: !originalPair ? 'original turn' : 'modified turn';
++					: !originalCurrentRef ? (originalIsBaseline ? 'baseline' : 'original turn') : 'modified turn';
+ 				this._stateManager.dispatchServerAction(compareUri, {
+ 					type: ActionType.ChangesetStatusChanged,
+ 					status: ChangesetStatus.Error,
+@@ -510,7 +514,7 @@ export class AgentHostChangesetService extends Disposable implements IAgentHostC
+ 				});
+ 				return compareUri;
+ 			}
+-			if (originalPair.current === modifiedPair.current) {
++			if (originalCurrentRef === modifiedPair.current) {
+ 				// Same endpoint on both sides — diff is empty by
+ 				// construction (covers compare(turn, turn) and the no-op
+ 				// turn case where two adjacent turns share a ref).
+@@ -528,7 +532,7 @@ export class AgentHostChangesetService extends Disposable implements IAgentHostC
+ 			}
+ 			const diffs = await this._gitService.computeFileDiffsBetweenRefs(workingDir, {
+ 				sessionUri: session,
+-				fromRef: originalPair.current,
++				fromRef: originalCurrentRef,
+ 				toRef: modifiedPair.current,
+ 			});
+ 			if (diffs === undefined) {
+@@ -540,7 +544,7 @@ export class AgentHostChangesetService extends Disposable implements IAgentHostC
+ 				this._stateManager.dispatchServerAction(compareUri, {
+ 					type: ActionType.ChangesetStatusChanged,
+ 					status: ChangesetStatus.Error,
+-					error: { errorType: 'computeFailed', message: `Failed to compute compare-turns diff from git (${originalPair.current}..${modifiedPair.current}).` },
++					error: { errorType: 'computeFailed', message: `Failed to compute compare-turns diff from git (${originalCurrentRef}..${modifiedPair.current}).` },
+ 				});
+ 				return compareUri;
+ 			}
+diff --git a/src/vs/platform/agentHost/node/agentHostCheckpointService.ts b/src/vs/platform/agentHost/node/agentHostCheckpointService.ts
+index df63863d037..fe502f1a7a6 100644
+--- a/src/vs/platform/agentHost/node/agentHostCheckpointService.ts
++++ b/src/vs/platform/agentHost/node/agentHostCheckpointService.ts
+@@ -174,6 +174,15 @@ export class AgentHostCheckpointService extends Disposable implements IAgentHost
+ 		}
+ 	}
+ 
++	async getBaselineCheckpointRef(sessionUri: URI): Promise<string | undefined> {
++		const ref = this._sessionDataService.openDatabase(sessionUri);
++		try {
++			return await ref.object.getMetadata(META_CHECKPOINT_BASE_REF);
++		} finally {
++			ref.dispose();
++		}
++	}
++
+ 	async disposeSessionData(sessionUri: URI): Promise<void> {
+ 		await this._sequencer.queue(sessionUri.toString(), () => this._disposeSessionData(sessionUri));
+ 	}
+diff --git a/src/vs/platform/agentHost/node/sessionDatabase.ts b/src/vs/platform/agentHost/node/sessionDatabase.ts
+index 90bde28e3a7..91b2b84b702 100644
+--- a/src/vs/platform/agentHost/node/sessionDatabase.ts
++++ b/src/vs/platform/agentHost/node/sessionDatabase.ts
+@@ -346,7 +346,7 @@ export class SessionDatabase implements ISessionDatabase {
+ 
+ 	async getTurnCheckpointRef(turnId: string): Promise<string | undefined> {
+ 		const db = await this._ensureDb();
+-		const row = await dbGet(db, 'SELECT checkpoint_ref FROM turns WHERE id = ?', [turnId]);
++		const row = await dbGet(db, 'SELECT checkpoint_ref FROM turns WHERE id = ?1 OR event_id = ?1 LIMIT 1', [turnId]);
+ 		return row?.checkpoint_ref as string | undefined ?? undefined;
+ 	}
+ 
+@@ -355,7 +355,7 @@ export class SessionDatabase implements ISessionDatabase {
+ 		const row = await dbGet(
+ 			db,
+ 			`SELECT checkpoint_ref FROM turns
+-				WHERE rowid < (SELECT rowid FROM turns WHERE id = ?)
++				WHERE rowid < (SELECT rowid FROM turns WHERE id = ?1 OR event_id = ?1 LIMIT 1)
+ 					AND checkpoint_ref IS NOT NULL
+ 				ORDER BY rowid DESC LIMIT 1`,
+ 			[turnId],
+diff --git a/src/vs/sessions/browser/actions/vscodeActions.ts b/src/vs/sessions/browser/actions/vscodeActions.ts
+index c906dead35a..ca6d25719a7 100644
+--- a/src/vs/sessions/browser/actions/vscodeActions.ts
++++ b/src/vs/sessions/browser/actions/vscodeActions.ts
+@@ -38,7 +38,7 @@ export class OpenInVSCodeAction extends Action2 {
+ 			icon: Codicon.vscodeInsiders,
+ 			precondition: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated()),
+ 			menu: [{
+-				id: Menus.TitleBarSessionMenu,
++				id: Menus.TitleBarCenterRight,
+ 				group: 'navigation',
+ 				order: 7,
+ 				when: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated(), IsPhoneLayoutContext.negate()),
+@@ -116,7 +116,7 @@ export class OpenInVSCodeWidgetContribution extends Disposable implements IWorkb
+ 		@IInstantiationService instantiationService: IInstantiationService,
+ 	) {
+ 		super();
+-		this._register(actionViewItemService.register(Menus.TitleBarSessionMenu, OpenInVSCodeAction.ID, (action, options) => {
++		this._register(actionViewItemService.register(Menus.TitleBarCenterRight, OpenInVSCodeAction.ID, (action, options) => {
+ 			return instantiationService.createInstance(OpenInVSCodeTitleBarWidget, action, options);
+ 		}, undefined));
+ 	}
+diff --git a/src/vs/sessions/browser/media/openInVSCode.css b/src/vs/sessions/browser/media/openInVSCode.css
+index 83871b32667..03119964326 100644
+--- a/src/vs/sessions/browser/media/openInVSCode.css
++++ b/src/vs/sessions/browser/media/openInVSCode.css
+@@ -19,17 +19,6 @@
+ 	touch-action: manipulation;
+ }
+ 
+-.monaco-workbench .open-in-vscode-titlebar-widget::after {
+-	content: '';
+-	position: absolute;
+-	right: -6px;
+-	top: 4px;
+-	bottom: 4px;
+-	width: 1px;
+-	background-color: var(--vscode-widget-border, rgba(128, 128, 128, 0.5));
+-	pointer-events: none;
+-}
+-
+ .monaco-workbench .open-in-vscode-titlebar-widget > .open-in-vscode-titlebar-widget-icon {
+ 	width: 16px;
+ 	height: 16px;
+diff --git a/src/vs/sessions/browser/menus.ts b/src/vs/sessions/browser/menus.ts
+index 3cf5b8ede5f..16345634063 100644
+--- a/src/vs/sessions/browser/menus.ts
++++ b/src/vs/sessions/browser/menus.ts
+@@ -14,6 +14,8 @@ export const Menus = {
+ 	CommandCenterCenter: new MenuId('SessionsCommandCenterCenter'),
+ 	TitleBarContext: new MenuId('SessionsTitleBarContext'),
+ 	TitleBarLeftLayout: new MenuId('SessionsTitleBarLeftLayout'),
++	TitleBarCenterLeft: new MenuId('SessionsTitleBarCenterLeft'),
++	TitleBarCenterRight: new MenuId('SessionsTitleBarCenterRight'),
+ 	TitleBarSessionTitle: new MenuId('SessionsTitleBarSessionTitle'),
+ 	TitleBarSessionMenu: new MenuId('SessionsTitleBarSessionMenu'),
+ 	TitleBarRightLayout: new MenuId('SessionsTitleBarRightLayout'),
+diff --git a/src/vs/sessions/browser/parts/chatCompositeBar.ts b/src/vs/sessions/browser/parts/chatCompositeBar.ts
+index 4dfcc55ad92..4c4fa04393f 100644
+--- a/src/vs/sessions/browser/parts/chatCompositeBar.ts
++++ b/src/vs/sessions/browser/parts/chatCompositeBar.ts
+@@ -11,8 +11,6 @@ import { ScrollableElement } from '../../../base/browser/ui/scrollbar/scrollable
+ import { ScrollbarVisibility } from '../../../base/common/scrollable.js';
+ import { autorun } from '../../../base/common/observable.js';
+ import { IThemeService } from '../../../platform/theme/common/themeService.js';
+-import { PANEL_ACTIVE_TITLE_BORDER, PANEL_ACTIVE_TITLE_FOREGROUND, PANEL_INACTIVE_TITLE_FOREGROUND } from '../../../workbench/common/theme.js';
+-import { agentsPanelBackground } from '../../common/theme.js';
+ import { Action } from '../../../base/common/actions.js';
+ import { ActionBar } from '../../../base/browser/ui/actionbar/actionbar.js';
+ import { Codicon } from '../../../base/common/codicons.js';
+@@ -23,14 +21,9 @@ import { localize } from '../../../nls.js';
+ import { IQuickInputService } from '../../../platform/quickinput/common/quickInput.js';
+ import { IChat, SessionStatus } from '../../services/sessions/common/session.js';
+ import { IActiveSession, ISessionsManagementService } from '../../services/sessions/common/sessionsManagement.js';
+-import { IInstantiationService } from '../../../platform/instantiation/common/instantiation.js';
+-import { HiddenItemStrategy, MenuWorkbenchToolBar } from '../../../platform/actions/browser/toolbar.js';
+-import { Menus } from '../menus.js';
+-import { LocalSelectionTransfer } from '../../../platform/dnd/browser/dnd.js';
+-import { DraggedSessionIdentifier, SessionsDataTransfers } from '../dnd.js';
+-import { applyDragImage } from '../../../base/browser/ui/dnd/dnd.js';
+ import { IHoverService } from '../../../platform/hover/browser/hover.js';
+ import { getDefaultHoverDelegate } from '../../../base/browser/ui/hover/hoverDelegateFactory.js';
++import { applySessionBarThemeColors } from './sessionBarStyles.js';
+ 
+ interface IChatTab {
+ 	readonly chat: IChat;
+@@ -38,20 +31,20 @@ interface IChatTab {
+ }
+ 
+ /**
+- * A composite bar that displays chats within an agent session as tabs.
++ * A composite bar that displays the chats within an agent session as tabs.
+  * Selecting a tab loads that chat in the chat view pane instead of switching view containers.
+  *
+- * The bar auto-hides when there is only one chat in the session and shows when there are multiple.
++ * The bar is shown only when the session has multiple chats; a single chat is already
++ * represented by the {@link SessionHeader} title.
+  *
+  * The hosting view tells the bar which session is relevant via {@link setSession}.
+  */
+ export class ChatCompositeBar extends Disposable {
+ 
+ 	private readonly _container: HTMLElement;
++	private readonly _tabsRow: HTMLElement;
+ 	private readonly _tabsContainer: HTMLElement;
+ 	private readonly _tabsScrollbar: ScrollableElement;
+-	private readonly _toolbar: MenuWorkbenchToolBar;
+-	private readonly _inlineToolbar: MenuWorkbenchToolBar;
+ 	private readonly _tabs: IChatTab[] = [];
+ 	private readonly _tabDisposables = this._register(new DisposableStore());
+ 
+@@ -61,9 +54,10 @@ export class ChatCompositeBar extends Disposable {
+ 	private readonly _onDidChangeVisibility = this._register(new Emitter<boolean>());
+ 	readonly onDidChangeVisibility: Event<boolean> = this._onDidChangeVisibility.event;
+ 
+-	private _visible = false;
++	private readonly _onDidChangeHeight = this._register(new Emitter<void>());
++	readonly onDidChangeHeight: Event<void> = this._onDidChangeHeight.event;
+ 
+-	private readonly _sessionTransfer = LocalSelectionTransfer.getInstance<DraggedSessionIdentifier>();
++	private _visible = false;
+ 
+ 	get element(): HTMLElement {
+ 		return this._container;
+@@ -73,26 +67,35 @@ export class ChatCompositeBar extends Disposable {
+ 		return this._visible;
+ 	}
+ 
++	get height(): number {
++		return this._visible ? this._container.offsetHeight : 0;
++	}
++
+ 	constructor(
+ 		@IThemeService private readonly _themeService: IThemeService,
+ 		@ISessionsManagementService private readonly _sessionsManagementService: ISessionsManagementService,
+ 		@IContextMenuService private readonly _contextMenuService: IContextMenuService,
+ 		@IQuickInputService private readonly _quickInputService: IQuickInputService,
+ 		@IHoverService private readonly _hoverService: IHoverService,
+-		@IInstantiationService instantiationService: IInstantiationService,
+ 	) {
+ 		super();
+ 
+-		this._container = $('.chat-composite-bar');
+-		this._tabsContainer = $('.chat-composite-bar-tabs');
++		this._container = $('.chat-composite-bar.session-chat-tabs-bar');
+ 
++		// Tabs row — only shown when the session has multiple chats.
++		this._tabsRow = $('.chat-composite-bar-tabs-row');
++		this._container.appendChild(this._tabsRow);
++
++		this._tabsContainer = $('.chat-composite-bar-tabs');
++		this._tabsContainer.setAttribute('role', 'tablist');
++		this._tabsContainer.setAttribute('aria-label', localize('chatTabsAriaLabel', "Chats"));
+ 		this._tabsScrollbar = this._register(new ScrollableElement(this._tabsContainer, {
+ 			horizontal: ScrollbarVisibility.Hidden,
+ 			vertical: ScrollbarVisibility.Hidden,
+ 			scrollYToX: true,
+ 			useShadows: false,
+ 		}));
+-		this._container.appendChild(this._tabsScrollbar.getDomNode());
++		this._tabsRow.appendChild(this._tabsScrollbar.getDomNode());
+ 
+ 		// Keep the visual scrollbar in sync with native scrolling inside the tabs container
+ 		this._register(addDisposableListener(this._tabsContainer, EventType.SCROLL, () => {
+@@ -106,22 +109,6 @@ export class ChatCompositeBar extends Disposable {
+ 			}
+ 		}));
+ 
+-		const inlineToolbarContainer = $('.chat-composite-bar-inline-toolbar');
+-		this._container.appendChild(inlineToolbarContainer);
+-		this._inlineToolbar = this._register(instantiationService.createInstance(MenuWorkbenchToolBar, inlineToolbarContainer, Menus.SessionBarInlineToolbar, {
+-			hiddenItemStrategy: HiddenItemStrategy.Ignore,
+-			menuOptions: { shouldForwardArgs: true },
+-			highlightToggledItems: true,
+-		}));
+-
+-		const toolbarContainer = $('.chat-composite-bar-toolbar');
+-		this._container.appendChild(toolbarContainer);
+-		this._toolbar = this._register(instantiationService.createInstance(MenuWorkbenchToolBar, toolbarContainer, Menus.SessionBarToolbar, {
+-			hiddenItemStrategy: HiddenItemStrategy.Ignore,
+-			menuOptions: { shouldForwardArgs: true },
+-			highlightToggledItems: true,
+-		}));
+-
+ 		// Scroll active tab into view + update scroll dimensions on resize
+ 		const resizeObserver = this._register(new DisposableResizeObserver('ChatCompositeBar.activeTabReveal', () => {
+ 			this._updateScrollDimensions();
+@@ -129,38 +116,15 @@ export class ChatCompositeBar extends Disposable {
+ 		}));
+ 		this._register(resizeObserver.observe(this._tabsContainer));
+ 
++		// Report height changes so the host can re-layout
++		const heightObserver = this._register(new DisposableResizeObserver('ChatCompositeBar.height', () => {
++			this._onDidChangeHeight.fire();
++		}));
++		this._register(heightObserver.observe(this._container));
++
+ 		this._setVisible(false);
+ 		this._updateStyles();
+ 		this._register(this._themeService.onDidColorThemeChange(() => this._updateStyles()));
+-
+-		this._registerDragSource();
+-	}
+-
+-	private _registerDragSource(): void {
+-		this._container.draggable = true;
+-
+-		this._register(addDisposableListener(this._container, EventType.DRAG_START, (e: DragEvent) => {
+-			const session = this._session;
+-			if (!session || !e.dataTransfer) {
+-				e.preventDefault();
+-				return;
+-			}
+-
+-			this._sessionTransfer.setData(
+-				[new DraggedSessionIdentifier(session.sessionId, session.resource)],
+-				DraggedSessionIdentifier.prototype,
+-			);
+-
+-			const payload = JSON.stringify({ sessionId: session.sessionId, resource: session.resource.toString() });
+-			e.dataTransfer.setData(SessionsDataTransfers.SESSION, payload);
+-			e.dataTransfer.effectAllowed = 'move';
+-
+-			applyDragImage(e, this._container, session.title.get());
+-		}));
+-
+-		this._register(addDisposableListener(this._container, EventType.DRAG_END, () => {
+-			this._sessionTransfer.clearData(DraggedSessionIdentifier.prototype);
+-		}));
+ 	}
+ 
+ 	/**
+@@ -172,8 +136,6 @@ export class ChatCompositeBar extends Disposable {
+ 			return;
+ 		}
+ 		this._session = session;
+-		this._toolbar.context = session;
+-		this._inlineToolbar.context = session;
+ 
+ 		const store = new DisposableStore();
+ 		this._sessionDisposables.value = store;
+@@ -189,10 +151,9 @@ export class ChatCompositeBar extends Disposable {
+ 			const activeChatUri = session.activeChat.read(reader)?.resource.toString() ?? '';
+ 			const mainChatUri = session.mainChat.read(reader).resource.toString();
+ 			this._rebuildTabs(chats, activeChatUri, mainChatUri);
+-		}));
+ 
+-		store.add(autorun(reader => {
+-			this._setVisible(session.isCreated.read(reader));
++			// Only show the tab strip once the session is created and has multiple chats.
++			this._setVisible(session.isCreated.read(reader) && chats.length > 1);
+ 		}));
+ 	}
+ 
+@@ -207,6 +168,8 @@ export class ChatCompositeBar extends Disposable {
+ 
+ 		this._updateActiveTab(activeChatId);
+ 		this._updateScrollDimensions();
++
++		this._onDidChangeHeight.fire();
+ 	}
+ 
+ 	private _updateScrollDimensions(): void {
+@@ -368,78 +331,6 @@ export class ChatCompositeBar extends Disposable {
+ 	}
+ 
+ 	private _updateStyles(): void {
+-		const theme = this._themeService.getColorTheme();
+-
+-		const bg = theme.getColor(agentsPanelBackground);
+-		const activeFg = theme.getColor(PANEL_ACTIVE_TITLE_FOREGROUND);
+-		const inactiveFg = theme.getColor(PANEL_INACTIVE_TITLE_FOREGROUND);
+-		const activeBorder = theme.getColor(PANEL_ACTIVE_TITLE_BORDER);
+-
+-		this._container.style.setProperty('--chat-bar-background', bg?.toString() ?? '');
+-		this._container.style.setProperty('--chat-tab-active-foreground', activeFg?.toString() ?? '');
+-		this._container.style.setProperty('--chat-tab-inactive-foreground', inactiveFg?.toString() ?? '');
+-		this._container.style.setProperty('--chat-tab-active-border', activeBorder?.toString() ?? '');
+-	}
+-}
+-
+-/**
+- * A lightweight variant of {@link ChatCompositeBar} that renders only the
+- * {@link Menus.SessionBarToolbar} menu using the same `.chat-composite-bar-toolbar`
+- * styling. Unlike the full composite bar, this toolbar is absolutely positioned
+- * at the top-right of the session view and does not allocate any vertical space.
+- *
+- * It is shown only when the hosted session exists but has not yet been created.
+- */
+-export class SessionViewFloatingToolbar extends Disposable {
+-
+-	private readonly _container: HTMLElement;
+-	private readonly _toolbar: MenuWorkbenchToolBar;
+-	private _session: IActiveSession | undefined;
+-	private readonly _sessionDisposables = this._register(new MutableDisposable<DisposableStore>());
+-
+-	get element(): HTMLElement {
+-		return this._container;
+-	}
+-
+-	constructor(
+-		@IInstantiationService instantiationService: IInstantiationService,
+-	) {
+-		super();
+-
+-		this._container = $('.chat-composite-bar.chat-composite-bar-toolbar-floating');
+-		const toolbar = $('.chat-composite-bar-toolbar');
+-		this._container.appendChild(toolbar);
+-
+-		this._toolbar = this._register(instantiationService.createInstance(MenuWorkbenchToolBar, toolbar, Menus.SessionBarToolbar, {
+-			hiddenItemStrategy: HiddenItemStrategy.Ignore,
+-			menuOptions: { shouldForwardArgs: true },
+-			highlightToggledItems: true,
+-		}));
+-
+-		this._setVisible(false);
+-	}
+-
+-	setSession(session: IActiveSession | undefined): void {
+-		if (this._session === session) {
+-			return;
+-		}
+-		this._session = session;
+-		this._toolbar.context = session;
+-
+-		const store = new DisposableStore();
+-		this._sessionDisposables.value = store;
+-
+-		if (!session) {
+-			this._setVisible(false);
+-			return;
+-		}
+-
+-		store.add(autorun(reader => {
+-			this._setVisible(!session.isCreated.read(reader));
+-		}));
+-	}
+-
+-	private _setVisible(visible: boolean): void {
+-		this._container.style.display = visible ? '' : 'none';
++		applySessionBarThemeColors(this._container, this._themeService.getColorTheme());
+ 	}
+ }
+diff --git a/src/vs/sessions/browser/parts/chatView.ts b/src/vs/sessions/browser/parts/chatView.ts
+index a1013ec6dbd..e4edbdf6aea 100644
+--- a/src/vs/sessions/browser/parts/chatView.ts
++++ b/src/vs/sessions/browser/parts/chatView.ts
+@@ -5,9 +5,12 @@
+ 
+ import { $, size } from '../../../base/browser/dom.js';
+ import { ISerializableView, IViewSize } from '../../../base/browser/ui/grid/grid.js';
++import { ProgressBar } from '../../../base/browser/ui/progressbar/progressbar.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
+ import { Disposable } from '../../../base/common/lifecycle.js';
+ import { URI } from '../../../base/common/uri.js';
++import { defaultProgressBarStyles } from '../../../platform/theme/browser/defaultStyles.js';
++import { IProgressScope, ScopedProgressIndicator } from '../../../workbench/services/progress/browser/progressIndicator.js';
+ import { IChat } from '../../services/sessions/common/session.js';
+ 
+ /**
+@@ -38,6 +41,12 @@ export abstract class AbstractChatView extends Disposable implements ISerializab
+ 	private readonly _onDidChange = this._register(new Emitter<IViewSize | undefined>());
+ 	readonly onDidChange: Event<IViewSize | undefined> = this._onDidChange.event;
+ 
++	/**
++	 * Lazily-created progress indicator scoped to this leaf. Mirrors how each
++	 * editor group owns its own {@link ProgressBar} + `ScopedProgressIndicator`.
++	 */
++	private _progressIndicator: ScopedProgressIndicator | undefined;
++
+ 	/**
+ 	 * Discriminates the concrete subclass. Used by the session view host to
+ 	 * decide whether the current concrete view can be reused or must be
+@@ -91,6 +100,28 @@ export abstract class AbstractChatView extends Disposable implements ISerializab
+ 		// no-op by default
+ 	}
+ 
++	/**
++	 * Shows an indeterminate progress bar at the top of this leaf while the
++	 * given promise is pending, mirroring how each editor group surfaces
++	 * progress on its own {@link ProgressBar} (see `EditorGroupView` /
++	 * `ScopedProgressIndicator`). The bar is scoped to this view, so concurrent
++	 * loads in other grid leaves are unaffected. Overlapping loads on this leaf
++	 * are joined by the indicator so the bar only hides once all have settled.
++	 * The optional `delay` avoids flashing the bar for fast (e.g. cached) loads.
++	 */
++	protected showProgressWhile(promise: Promise<unknown>, delay?: number): void {
++		if (!this._progressIndicator) {
++			// Created lazily and pinned to the top of the leaf via CSS.
++			const progressBar = this._register(new ProgressBar(this.element, defaultProgressBarStyles));
++			progressBar.hide();
++			// A chat leaf is always the active surface within its own grid leaf,
++			// so its progress scope is permanently active.
++			const scope: IProgressScope = { isActive: true, onDidChangeActive: Event.None };
++			this._progressIndicator = this._register(new ScopedProgressIndicator(progressBar, scope));
++		}
++		this._progressIndicator.showWhile(promise, delay);
++	}
++
+ 	/**
+ 	 * Called by the workbench grid to size this leaf. Sizes {@link element}
+ 	 * to the allocated dimensions and then delegates to {@link doLayout} so
+diff --git a/src/vs/sessions/browser/parts/media/chatCompositeBar.css b/src/vs/sessions/browser/parts/media/chatCompositeBar.css
+index e0443dfc97e..6899a02f9ad 100644
+--- a/src/vs/sessions/browser/parts/media/chatCompositeBar.css
++++ b/src/vs/sessions/browser/parts/media/chatCompositeBar.css
+@@ -5,18 +5,153 @@
+ 
+ .chat-composite-bar {
+ 	display: flex;
+-	align-items: center;
++	flex-direction: column;
+ 	background-color: var(--session-view-background);
+ 	color: var(--session-view-foreground);
+-	padding: 0 4px;
+-	height: 35px;
+ 	flex-shrink: 0;
+ 	overflow: hidden;
++}
++
++/* Header host: title row + meta row, with the top padding for the whole bar area */
++.chat-composite-bar.session-header-bar {
++	padding: 6px 10px 0;
++}
++
++/* Tabs host: the chat tab strip, shown only when the session has multiple chats */
++.chat-composite-bar.session-chat-tabs-bar {
++	padding: 0 10px;
+ 	container-type: inline-size;
+ }
+ 
++/* Header: a status icon column next to a main column (title row + meta row).
++	Mirrors the sessions list so the meta row aligns under the title. */
++.chat-composite-bar-header {
++	display: flex;
++	flex-direction: row;
++	align-items: flex-start;
++	gap: 6px;
++	padding-bottom: 6px;
++	border-bottom: 1px solid color-mix(in srgb, var(--session-view-foreground) 12%, transparent);
++}
++
++/* Main column stacks the title row and the meta row */
++.chat-composite-bar-header-main {
++	display: flex;
++	flex-direction: column;
++	gap: 2px;
++	flex: 1 1 auto;
++	min-width: 0;
++}
++
++/* Title row: title + actions */
++.chat-composite-bar-title-row {
++	display: flex;
++	align-items: center;
++	gap: 6px;
++	height: 26px;
++}
++
++/* Status icon column — sits beside the main column, centered on the title line.
++	The compound selector (with .session-header-bar) raises specificity above the
++	base `.codicon { display: inline-block }` rule so the flex centering wins. */
++.session-header-bar .chat-composite-bar-session-icon {
++	display: flex;
++	align-items: center;
++	justify-content: center;
++	flex-shrink: 0;
++	height: 26px;
++	font-size: 16px;
++	color: var(--session-view-foreground);
++}
++
++.chat-composite-bar-session-title {
++	flex: 1 1 auto;
++	min-width: 0;
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++	font-weight: 600;
++	font-size: 13px;
++	color: var(--chat-tab-active-foreground, var(--session-view-foreground));
++}
++
++.chat-composite-bar-title-actions {
++	display: flex;
++	align-items: center;
++	gap: 2px;
++	flex-shrink: 0;
++	margin-left: auto;
++}
++
++/* Meta row: workspace · branch · diff stats */
++.chat-composite-bar-meta-row {
++	display: flex;
++	align-items: center;
++	gap: 6px;
++	height: 22px;
++	font-size: 12px;
++	line-height: 18px;
++	color: var(--chat-tab-inactive-foreground, var(--session-view-foreground));
++	overflow: hidden;
++	white-space: nowrap;
++}
++
++.chat-composite-bar-meta-workspace-label,
++.chat-composite-bar-meta-branch-label {
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++	min-width: 0;
++}
++
++.chat-composite-bar-meta-workspace,
++.chat-composite-bar-meta-branch {
++	display: inline-flex;
++	align-items: center;
++	gap: 3px;
++	min-width: 0;
++	overflow: hidden;
++}
++
++.chat-composite-bar-meta-workspace-icon,
++.chat-composite-bar-meta-branch-icon {
++	display: inline-flex;
++	align-items: center;
++	font-size: 14px;
++	flex-shrink: 0;
++}
++
++.chat-composite-bar-meta-separator::before {
++	content: '\00B7';
++	opacity: 0.8;
++}
++
++.chat-composite-bar-meta-diff {
++	display: inline-flex;
++	align-items: center;
++	gap: 6px;
++	flex-shrink: 0;
++	font-variant-numeric: tabular-nums;
++}
++
++.chat-composite-bar-meta-added {
++	color: var(--vscode-chat-linesAddedForeground);
++}
++
++.chat-composite-bar-meta-removed {
++	color: var(--vscode-chat-linesRemovedForeground);
++}
++
++/* Tabs row */
++.chat-composite-bar-tabs-row {
++	display: flex;
++	align-items: center;
++	height: 35px;
++	overflow: hidden;
++}
++
+ /* The ScrollableElement wrapper holding the tabs is the shrinkable flex item */
+-.chat-composite-bar > .monaco-scrollable-element {
++.chat-composite-bar-tabs-row > .monaco-scrollable-element {
+ 	flex: 0 1 auto;
+ 	min-width: 0;
+ 	height: 100%;
+@@ -33,21 +168,32 @@
+ 	display: flex;
+ 	align-items: center;
+ 	flex-shrink: 0;
+-	margin-left: 4px;
+ }
+ 
+ .chat-composite-bar-toolbar {
+ 	display: flex;
+ 	align-items: center;
+ 	flex-shrink: 0;
+-	margin-left: auto;
+-	padding-left: 4px;
+ }
+ 
++/* Keep header toolbar buttons from dictating the row height */
++.chat-composite-bar-title-actions .action-item .action-label,
++.chat-composite-bar-meta-row .chat-composite-bar-inline-toolbar .action-item .action-label {
++	height: 20px;
++	line-height: 20px;
++	padding: 0 2px;
++}
++
++/* Floating variant: a lightweight, absolutely positioned toolbar with no header chrome */
+ .chat-composite-bar.chat-composite-bar-toolbar-floating {
+ 	position: absolute;
+ 	top: 0px;
+ 	right: 0px;
++	flex-direction: row;
++	align-items: center;
++	padding: 0 4px;
++	border-bottom: none;
++	background: transparent;
+ 	container-type: unset;
+ }
+ 
+diff --git a/src/vs/sessions/browser/parts/media/sessionsPart.css b/src/vs/sessions/browser/parts/media/sessionsPart.css
+index 0240b1b67db..053ac0c4e02 100644
+--- a/src/vs/sessions/browser/parts/media/sessionsPart.css
++++ b/src/vs/sessions/browser/parts/media/sessionsPart.css
+@@ -29,6 +29,24 @@
+ 	top: 0;
+ }
+ 
++/* Each grid leaf surfaces its own load progress on a bar pinned to its top, mirroring how each editor group owns its own ProgressBar. */
++.monaco-workbench .part.sessionspart .chat-view {
++	position: relative;
++}
++
++.monaco-workbench .part.sessionspart .chat-view > .monaco-progress-container {
++	position: absolute;
++	top: 0;
++	left: 0;
++	right: 0;
++	z-index: 10;
++}
++
++/* While sessions are being restored on startup, hide the grid so the empty new-session view does not flash before the restored sessions are laid out. The progress bar (a sibling above) stays visible to indicate loading. */
++.monaco-workbench .part.sessionspart > .content > .restoring {
++	visibility: hidden;
++}
++
+ .monaco-workbench .part.sessionspart .title-actions .actions-container {
+ 	justify-content: flex-end;
+ }
+diff --git a/src/vs/sessions/browser/parts/media/titlebarpart.css b/src/vs/sessions/browser/parts/media/titlebarpart.css
+index 56bfb072369..4ba51885c19 100644
+--- a/src/vs/sessions/browser/parts/media/titlebarpart.css
++++ b/src/vs/sessions/browser/parts/media/titlebarpart.css
+@@ -29,26 +29,76 @@
+ }
+ 
+ .agent-sessions-workbench.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-left {
+-	width: fit-content;
+-	flex-grow: 0;
++	width: auto;
++	flex: 1 1 0;
+ }
+ 
+ .agent-sessions-workbench.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-center {
+-	flex: 1;
++	flex: 0 1 auto;
+ 	max-width: none;
++	display: flex;
++	align-items: center;
++	justify-content: center;
++	gap: 4px;
++	min-width: 0;
+ }
+ 
+ .agent-sessions-workbench.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-center .window-title {
+ 	margin: unset;
++	/* Match the VS Code window command center font size. */
++	font-size: 12px;
+ }
+ 
+ .agent-sessions-workbench.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-right {
+ 	order: 2;
+-	width: fit-content;
+-	flex-grow: 0;
++	width: auto;
++	flex: 1 1 0;
+ 	justify-content: flex-end;
+ }
+ 
++/* Center navigation / actions toolbars that flank the command center box. */
++.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-center > .titlebar-actions-container {
++	display: none;
++	flex-shrink: 0;
++	-webkit-app-region: no-drag;
++	height: 100%;
++	align-items: center;
++}
++
++.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-center > .titlebar-actions-container:not(.has-no-actions) {
++	display: flex;
++}
++
++/* The right-hand center actions (Open in VS Code) take no horizontal space in the
++ * centered cluster: the container is zero-width and overflows to the right. This way
++ * the widget's hover expansion grows rightward without widening the cluster, so the
++ * window-centered command center box never gets pushed. */
++.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-center > .titlebar-center-actions-container {
++	width: 0;
++	flex: 0 0 0;
++	overflow: visible;
++	/* The buttons overflow rightward into the area painted by .titlebar-right (a
++	 * later, static drag region). Lift this container above it so the overflowing
++	 * actions (Run, Open in VS Code) stay interactive — matching .left-toolbar-container. */
++	position: relative;
++	z-index: 2500;
++	-webkit-app-region: no-drag;
++}
++
++/* The container itself is zero-width, so its -webkit-app-region: no-drag carves out a
++ * zero-width hole and the overflowing buttons would otherwise sit inside the titlebar's
++ * OS drag region (no pointer cursor, swallowed clicks). Re-declare no-drag on the action
++ * items, which have real content width, so each button gets a proper no-drag hit region.
++ * (The Open in VS Code widget already does this on its own element; this covers Run and
++ * any other action hosted here.) */
++.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-center > .titlebar-center-actions-container .monaco-action-bar .action-item {
++	-webkit-app-region: no-drag;
++}
++
++.monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-center > .titlebar-actions-container .monaco-action-bar .action-item:not(.disabled) .codicon {
++	color: var(--vscode-icon-foreground);
++}
++
+ /* Session Title Actions Container (before right toolbar) */
+ .monaco-workbench .part.titlebar > .sessions-titlebar-container > .titlebar-right > .titlebar-actions-container {
+ 	display: none;
+diff --git a/src/vs/sessions/browser/parts/sessionBarStyles.ts b/src/vs/sessions/browser/parts/sessionBarStyles.ts
+new file mode 100644
+index 00000000000..b7f5d610107
+--- /dev/null
++++ b/src/vs/sessions/browser/parts/sessionBarStyles.ts
+@@ -0,0 +1,26 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { IColorTheme } from '../../../platform/theme/common/themeService.js';
++import { PANEL_ACTIVE_TITLE_BORDER, PANEL_ACTIVE_TITLE_FOREGROUND, PANEL_INACTIVE_TITLE_FOREGROUND } from '../../../workbench/common/theme.js';
++import { agentsPanelBackground } from '../../common/theme.js';
++
++/**
++ * Applies the shared session bar CSS custom properties onto the given container.
++ *
++ * These tokens drive the foreground/background/border treatment that the session
++ * header and the chat tab strip share, so both surfaces stay visually in sync.
++ */
++export function applySessionBarThemeColors(container: HTMLElement, theme: IColorTheme): void {
++	const bg = theme.getColor(agentsPanelBackground);
++	const activeFg = theme.getColor(PANEL_ACTIVE_TITLE_FOREGROUND);
++	const inactiveFg = theme.getColor(PANEL_INACTIVE_TITLE_FOREGROUND);
++	const activeBorder = theme.getColor(PANEL_ACTIVE_TITLE_BORDER);
++
++	container.style.setProperty('--chat-bar-background', bg?.toString() ?? '');
++	container.style.setProperty('--chat-tab-active-foreground', activeFg?.toString() ?? '');
++	container.style.setProperty('--chat-tab-inactive-foreground', inactiveFg?.toString() ?? '');
++	container.style.setProperty('--chat-tab-active-border', activeBorder?.toString() ?? '');
++}
+diff --git a/src/vs/sessions/browser/parts/sessionHeader.ts b/src/vs/sessions/browser/parts/sessionHeader.ts
+new file mode 100644
+index 00000000000..cf2ccd83b42
+--- /dev/null
++++ b/src/vs/sessions/browser/parts/sessionHeader.ts
+@@ -0,0 +1,376 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import './media/chatCompositeBar.css';
++import { Disposable, DisposableStore, MutableDisposable } from '../../../base/common/lifecycle.js';
++import { Emitter, Event } from '../../../base/common/event.js';
++import { $, addDisposableListener, DisposableResizeObserver, EventType, reset } from '../../../base/browser/dom.js';
++import { autorun, IReader } from '../../../base/common/observable.js';
++import { IThemeService } from '../../../platform/theme/common/themeService.js';
++import { Codicon } from '../../../base/common/codicons.js';
++import { ThemeIcon, themeColorFromId } from '../../../base/common/themables.js';
++import { asCssVariable } from '../../../platform/theme/common/colorUtils.js';
++import { localize } from '../../../nls.js';
++import { SessionStatus } from '../../services/sessions/common/session.js';
++import { IActiveSession } from '../../services/sessions/common/sessionsManagement.js';
++import { IInstantiationService } from '../../../platform/instantiation/common/instantiation.js';
++import { HiddenItemStrategy, MenuWorkbenchToolBar } from '../../../platform/actions/browser/toolbar.js';
++import { Menus } from '../menus.js';
++import { LocalSelectionTransfer } from '../../../platform/dnd/browser/dnd.js';
++import { DraggedSessionIdentifier, SessionsDataTransfers } from '../dnd.js';
++import { applyDragImage } from '../../../base/browser/ui/dnd/dnd.js';
++import { applySessionBarThemeColors } from './sessionBarStyles.js';
++
++/**
++ * The session header shown at the top of a session view. It surfaces the session
++ * identity (status icon + title), a meta row (workspace · branch · diff stats),
++ * and the session toolbars (e.g. Run, Open in VS Code, New Chat).
++ *
++ * It is intentionally decoupled from the {@link ChatCompositeBar} (the chat tab
++ * strip) so the two surfaces evolve independently. The hosting view tells the
++ * header which session is relevant via {@link setSession}.
++ */
++export class SessionHeader extends Disposable {
++
++	private readonly _container: HTMLElement;
++	private readonly _iconEl: HTMLElement;
++	private readonly _titleEl: HTMLElement;
++	private readonly _metaRow: HTMLElement;
++	private readonly _toolbar: MenuWorkbenchToolBar;
++	private readonly _inlineToolbar: MenuWorkbenchToolBar;
++	private readonly _inlineToolbarContainer: HTMLElement;
++	private readonly _titleActionsEl: HTMLElement;
++
++	private readonly _sessionDisposables = this._register(new MutableDisposable<DisposableStore>());
++	private _session: IActiveSession | undefined;
++
++	private readonly _onDidChangeVisibility = this._register(new Emitter<boolean>());
++	readonly onDidChangeVisibility: Event<boolean> = this._onDidChangeVisibility.event;
++
++	private readonly _onDidChangeHeight = this._register(new Emitter<void>());
++	readonly onDidChangeHeight: Event<void> = this._onDidChangeHeight.event;
++
++	private _visible = false;
++
++	private readonly _sessionTransfer = LocalSelectionTransfer.getInstance<DraggedSessionIdentifier>();
++
++	get element(): HTMLElement {
++		return this._container;
++	}
++
++	get visible(): boolean {
++		return this._visible;
++	}
++
++	get height(): number {
++		return this._visible ? this._container.offsetHeight : 0;
++	}
++
++	constructor(
++		@IThemeService private readonly _themeService: IThemeService,
++		@IInstantiationService instantiationService: IInstantiationService,
++	) {
++		super();
++
++		this._container = $('.chat-composite-bar.session-header-bar');
++
++		// Header: a status icon column alongside a main column that stacks the title
++		// row (title + actions) and the meta row (workspace · branch · diff). This
++		// mirrors the sessions list so the meta row aligns under the title rather
++		// than under the status icon.
++		const header = $('.chat-composite-bar-header');
++		this._container.appendChild(header);
++
++		this._iconEl = $('.chat-composite-bar-session-icon');
++		header.appendChild(this._iconEl);
++
++		const main = $('.chat-composite-bar-header-main');
++		header.appendChild(main);
++
++		const titleRow = $('.chat-composite-bar-title-row');
++		main.appendChild(titleRow);
++
++		this._titleEl = $('.chat-composite-bar-session-title');
++		titleRow.appendChild(this._titleEl);
++
++		const titleActions = $('.chat-composite-bar-title-actions');
++		titleRow.appendChild(titleActions);
++		this._titleActionsEl = titleActions;
++
++		this._inlineToolbarContainer = $('.chat-composite-bar-inline-toolbar');
++		this._inlineToolbar = this._register(instantiationService.createInstance(MenuWorkbenchToolBar, this._inlineToolbarContainer, Menus.SessionBarInlineToolbar, {
++			hiddenItemStrategy: HiddenItemStrategy.Ignore,
++			menuOptions: { shouldForwardArgs: true },
++			highlightToggledItems: true,
++		}));
++
++		const toolbarContainer = $('.chat-composite-bar-toolbar');
++		titleActions.appendChild(toolbarContainer);
++		this._toolbar = this._register(instantiationService.createInstance(MenuWorkbenchToolBar, toolbarContainer, Menus.SessionBarToolbar, {
++			hiddenItemStrategy: HiddenItemStrategy.Ignore,
++			menuOptions: { shouldForwardArgs: true },
++			highlightToggledItems: true,
++		}));
++
++		this._metaRow = $('.chat-composite-bar-meta-row');
++		main.appendChild(this._metaRow);
++
++		// Report height changes (e.g. meta row content wrapping) so the host can re-layout
++		const heightObserver = this._register(new DisposableResizeObserver('SessionHeader.height', () => {
++			this._onDidChangeHeight.fire();
++		}));
++		this._register(heightObserver.observe(this._container));
++
++		this._setVisible(false);
++		this._updateStyles();
++		this._register(this._themeService.onDidColorThemeChange(() => this._updateStyles()));
++
++		this._registerDragSource();
++	}
++
++	private _registerDragSource(): void {
++		this._container.draggable = true;
++
++		this._register(addDisposableListener(this._container, EventType.DRAG_START, (e: DragEvent) => {
++			const session = this._session;
++			if (!session || !e.dataTransfer) {
++				e.preventDefault();
++				return;
++			}
++
++			// Don't initiate a drag when the gesture starts inside one of the
++			// header toolbars (Run, Open in VS Code, New Chat). A small pointer
++			// move during a button click would otherwise start a session drag
++			// and swallow the click.
++			const target = e.target as Node | null;
++			if (target && (this._titleActionsEl.contains(target) || this._inlineToolbarContainer.contains(target))) {
++				e.preventDefault();
++				return;
++			}
++
++			this._sessionTransfer.setData(
++				[new DraggedSessionIdentifier(session.sessionId, session.resource)],
++				DraggedSessionIdentifier.prototype,
++			);
++
++			const payload = JSON.stringify({ sessionId: session.sessionId, resource: session.resource.toString() });
++			e.dataTransfer.setData(SessionsDataTransfers.SESSION, payload);
++			e.dataTransfer.effectAllowed = 'move';
++
++			applyDragImage(e, this._container, session.title.get());
++		}));
++
++		this._register(addDisposableListener(this._container, EventType.DRAG_END, () => {
++			this._sessionTransfer.clearData(DraggedSessionIdentifier.prototype);
++		}));
++	}
++
++	/**
++	 * Tells the header which session is currently relevant. Pass `undefined` to clear.
++	 */
++	setSession(session: IActiveSession | undefined): void {
++		if (this._session === session) {
++			return;
++		}
++		this._session = session;
++		this._toolbar.context = session;
++		this._inlineToolbar.context = session;
++
++		const store = new DisposableStore();
++		this._sessionDisposables.value = store;
++
++		if (!session) {
++			this._setVisible(false);
++			return;
++		}
++
++		store.add(autorun(reader => {
++			this._updateHeader(session, reader);
++		}));
++
++		store.add(autorun(reader => {
++			this._setVisible(session.isCreated.read(reader));
++		}));
++	}
++
++	private _updateHeader(session: IActiveSession, reader: IReader): void {
++		// Session icon — mirror the status-based icon shown in the sessions list.
++		const status = session.status.read(reader);
++		const isRead = session.isRead.read(reader);
++		const isArchived = session.isArchived.read(reader);
++		const pullRequestIcon = session.workspace.read(reader)?.folders[0]?.gitRepository?.gitHubInfo.read(reader)?.pullRequest?.icon;
++		const icon = this._getStatusIcon(status, isRead, isArchived, pullRequestIcon);
++		this._iconEl.className = 'chat-composite-bar-session-icon';
++		this._iconEl.classList.add(...ThemeIcon.asClassNameArray(icon));
++		this._iconEl.style.color = icon.color ? asCssVariable(icon.color.id) : '';
++
++		// Session title
++		this._titleEl.textContent = session.title.read(reader) || localize('agentSessions.newSession', "New Session");
++
++		// Meta row: workspace · branch · diff stats
++		reset(this._metaRow);
++		const workspace = session.workspace.read(reader);
++		const branch = workspace?.folders.find(folder => folder.gitRepository?.branchName)?.gitRepository?.branchName?.trim();
++
++		let hasMeta = false;
++		const appendSeparator = () => {
++			if (hasMeta) {
++				this._metaRow.appendChild($('span.chat-composite-bar-meta-separator'));
++			}
++		};
++
++		if (workspace?.label) {
++			// Mirror the sessions list / hover icon logic: cloud for virtual workspaces,
++			// folder when the session runs in the repo checkout, worktree otherwise.
++			const isWorkspaceFolder = workspace.folders.length > 0 && workspace.folders[0]?.gitRepository?.workTreeUri === undefined;
++			const workspaceIcon = workspace.isVirtualWorkspace ? Codicon.cloud : isWorkspaceFolder ? Codicon.folder : Codicon.worktree;
++			const workspaceEl = $('span.chat-composite-bar-meta-workspace');
++			workspaceEl.appendChild($('span.chat-composite-bar-meta-workspace-icon' + ThemeIcon.asCSSSelector(workspaceIcon)));
++			const workspaceLabel = $('span.chat-composite-bar-meta-workspace-label');
++			workspaceLabel.textContent = workspace.label;
++			workspaceEl.appendChild(workspaceLabel);
++			this._metaRow.appendChild(workspaceEl);
++			hasMeta = true;
++		}
++
++		if (branch) {
++			appendSeparator();
++			const branchEl = $('span.chat-composite-bar-meta-branch');
++			branchEl.appendChild($('span.chat-composite-bar-meta-branch-icon' + ThemeIcon.asCSSSelector(Codicon.gitBranch)));
++			const branchLabel = $('span.chat-composite-bar-meta-branch-label');
++			branchLabel.textContent = branch;
++			branchEl.appendChild(branchLabel);
++			this._metaRow.appendChild(branchEl);
++			hasMeta = true;
++		}
++
++		// Aggregate insertions/deletions across all of the session's changes.
++		const changes = session.changes.read(reader);
++		let insertions = 0;
++		let deletions = 0;
++		for (const change of changes) {
++			insertions += change.insertions;
++			deletions += change.deletions;
++		}
++		if (insertions > 0 || deletions > 0) {
++			appendSeparator();
++			const diffEl = $('span.chat-composite-bar-meta-diff');
++			const addedEl = $('span.chat-composite-bar-meta-added');
++			addedEl.textContent = `+${insertions}`;
++			const removedEl = $('span.chat-composite-bar-meta-removed');
++			removedEl.textContent = `-${deletions}`;
++			diffEl.appendChild(addedEl);
++			diffEl.appendChild(removedEl);
++			this._metaRow.appendChild(diffEl);
++			hasMeta = true;
++		}
++
++		// The New Chat (`+`) toolbar always lives in the meta row (next to the diff
++		// stats), so the meta row is never empty.
++		this._metaRow.appendChild(this._inlineToolbarContainer);
++
++		this._onDidChangeHeight.fire();
++	}
++
++	/**
++	 * The status-based icon shown next to the session title. Mirrors the icon logic used by
++	 * the sessions list (`SessionsListRenderer.getStatusIcon`) so both surfaces stay in sync.
++	 * Replicated inline because the list renderer lives in the `contrib/` layer, which the
++	 * core `browser/parts/` layer must not import from.
++	 */
++	private _getStatusIcon(status: SessionStatus, isRead: boolean, isArchived: boolean, pullRequestIcon?: ThemeIcon): ThemeIcon {
++		switch (status) {
++			case SessionStatus.InProgress:
++				return { ...Codicon.sessionInProgress, color: themeColorFromId('textLink.foreground') };
++			case SessionStatus.NeedsInput:
++				return { ...Codicon.circleFilled, color: themeColorFromId('list.warningForeground') };
++			case SessionStatus.Error:
++				return { ...Codicon.error, color: themeColorFromId('errorForeground') };
++			default:
++				if (pullRequestIcon) {
++					return pullRequestIcon;
++				}
++				if (!isRead && !isArchived) {
++					return { ...Codicon.circleFilled, color: themeColorFromId('textLink.foreground') };
++				}
++				return { ...Codicon.circleSmallFilled, color: themeColorFromId('agentSessionReadIndicator.foreground') };
++		}
++	}
++
++	private _setVisible(visible: boolean): void {
++		const wasVisible = this._visible;
++		this._visible = visible;
++		this._container.style.display = this._visible ? '' : 'none';
++		if (wasVisible !== this._visible) {
++			this._onDidChangeVisibility.fire(this._visible);
++		}
++	}
++
++	private _updateStyles(): void {
++		applySessionBarThemeColors(this._container, this._themeService.getColorTheme());
++	}
++}
++
++/**
++ * A lightweight toolbar that renders only the {@link Menus.SessionBarToolbar} menu
++ * using the same `.chat-composite-bar-toolbar` styling. Unlike the full
++ * {@link SessionHeader}, this toolbar is absolutely positioned at the top-right of
++ * the session view and does not allocate any vertical space.
++ *
++ * It is shown only when the hosted session exists but has not yet been created.
++ */
++export class SessionViewFloatingToolbar extends Disposable {
++
++	private readonly _container: HTMLElement;
++	private readonly _toolbar: MenuWorkbenchToolBar;
++	private _session: IActiveSession | undefined;
++	private readonly _sessionDisposables = this._register(new MutableDisposable<DisposableStore>());
++
++	get element(): HTMLElement {
++		return this._container;
++	}
++
++	constructor(
++		@IInstantiationService instantiationService: IInstantiationService,
++	) {
++		super();
++
++		this._container = $('.chat-composite-bar.chat-composite-bar-toolbar-floating');
++		const toolbar = $('.chat-composite-bar-toolbar');
++		this._container.appendChild(toolbar);
++
++		this._toolbar = this._register(instantiationService.createInstance(MenuWorkbenchToolBar, toolbar, Menus.SessionBarToolbar, {
++			hiddenItemStrategy: HiddenItemStrategy.Ignore,
++			menuOptions: { shouldForwardArgs: true },
++			highlightToggledItems: true,
++		}));
++
++		this._setVisible(false);
++	}
++
++	setSession(session: IActiveSession | undefined): void {
++		if (this._session === session) {
++			return;
++		}
++		this._session = session;
++		this._toolbar.context = session;
++
++		const store = new DisposableStore();
++		this._sessionDisposables.value = store;
++
++		if (!session) {
++			this._setVisible(false);
++			return;
++		}
++
++		store.add(autorun(reader => {
++			this._setVisible(!session.isCreated.read(reader));
++		}));
++	}
++
++	private _setVisible(visible: boolean): void {
++		this._container.style.display = visible ? '' : 'none';
++	}
++}
+diff --git a/src/vs/sessions/browser/parts/sessionView.ts b/src/vs/sessions/browser/parts/sessionView.ts
+index 0316092ca40..8e84b182929 100644
+--- a/src/vs/sessions/browser/parts/sessionView.ts
++++ b/src/vs/sessions/browser/parts/sessionView.ts
+@@ -16,7 +16,8 @@ import { asCssVariable } from '../../../platform/theme/common/colorUtils.js';
+ import { IActiveSession } from '../../services/sessions/common/sessionsManagement.js';
+ import { IChatViewFactory } from '../../services/chatView/browser/chatViewFactory.js';
+ import { AbstractChatView, ChatViewKind } from './chatView.js';
+-import { ChatCompositeBar, SessionViewFloatingToolbar } from './chatCompositeBar.js';
++import { ChatCompositeBar } from './chatCompositeBar.js';
++import { SessionHeader, SessionViewFloatingToolbar } from './sessionHeader.js';
+ import { autorun } from '../../../base/common/observable.js';
+ import { SessionIsCreatedContext, SessionIsMaximizedContext, SessionIsStickyContext, SessionSupportsMultipleChatsContext } from '../../common/contextkeys.js';
+ import { activeSessionViewBackground, activeSessionViewForeground, inactiveSessionViewBackground, inactiveSessionViewForeground } from '../../common/theme.js';
+@@ -28,8 +29,8 @@ import { SessionStatus } from '../../services/sessions/common/session.js';
+  * this host so it no longer needs to remove/add grid views when the active
+  * chat view kind changes.
+  *
+- * Also hosts the {@link ChatCompositeBar} so that the bar lives alongside
+- * the chat view it relates to.
++ * Also hosts the {@link SessionHeader} and {@link ChatCompositeBar} so that they
++ * live alongside the chat view they relate to.
+  */
+ export class SessionView extends Disposable implements ISerializableView {
+ 
+@@ -39,9 +40,6 @@ export class SessionView extends Disposable implements ISerializableView {
+ 	private static readonly INACTIVE_BACKGROUND = asCssVariable(inactiveSessionViewBackground);
+ 	private static readonly INACTIVE_FOREGROUND = asCssVariable(inactiveSessionViewForeground);
+ 
+-	/** Height of the chat composite bar when visible. */
+-	private static readonly BAR_HEIGHT = 35;
+-
+ 	readonly element: HTMLElement = $('.session-view');
+ 
+ 	readonly minimumWidth = 200;
+@@ -52,6 +50,7 @@ export class SessionView extends Disposable implements ISerializableView {
+ 	private readonly _onDidChange = this._register(new Emitter<IViewSize | undefined>());
+ 	readonly onDidChange: Event<IViewSize | undefined> = this._onDidChange.event;
+ 
++	private readonly _header: SessionHeader;
+ 	private readonly _compositeBar: ChatCompositeBar;
+ 	private readonly _floatingToolbar: SessionViewFloatingToolbar;
+ 	private readonly _contentContainer: HTMLElement;
+@@ -88,6 +87,9 @@ export class SessionView extends Disposable implements ISerializableView {
+ 
+ 		const scopedInstantiationService = this._register(instantiationService.createChild(new ServiceCollection([IContextKeyService, scopedContextKeyService])));
+ 
++		this._header = this._register(scopedInstantiationService.createInstance(SessionHeader));
++		this.element.appendChild(this._header.element);
++
+ 		this._compositeBar = this._register(scopedInstantiationService.createInstance(ChatCompositeBar));
+ 		this.element.appendChild(this._compositeBar.element);
+ 
+@@ -99,8 +101,11 @@ export class SessionView extends Disposable implements ISerializableView {
+ 
+ 		this._applyActiveSessionStyles();
+ 
+-		// Re-layout children when the composite bar becomes visible/hidden
++		// Re-layout children when the header or composite bar changes visibility/height
++		this._register(this._header.onDidChangeVisibility(() => this._layoutChildren()));
++		this._register(this._header.onDidChangeHeight(() => this._layoutChildren()));
+ 		this._register(this._compositeBar.onDidChangeVisibility(() => this._layoutChildren()));
++		this._register(this._compositeBar.onDidChangeHeight(() => this._layoutChildren()));
+ 	}
+ 
+ 	openSession(session: IActiveSession | undefined): void {
+@@ -138,6 +143,7 @@ export class SessionView extends Disposable implements ISerializableView {
+ 				view.setChat(session.activeChat.read(reader));
+ 			}
+ 
++			this._header.setSession(session);
+ 			this._compositeBar.setSession(session);
+ 			this._floatingToolbar.setSession(session);
+ 			this._layoutChildren();
+@@ -177,7 +183,9 @@ export class SessionView extends Disposable implements ISerializableView {
+ 			return;
+ 		}
+ 		const { width, height, top, left } = this._lastLayout;
+-		const barHeight = this._compositeBar.visible ? SessionView.BAR_HEIGHT : 0;
++		const headerHeight = this._header.visible ? this._header.height : 0;
++		const tabsHeight = this._compositeBar.visible ? this._compositeBar.height : 0;
++		const barHeight = headerHeight + tabsHeight;
+ 		this._currentView.value?.layout(width, height - barHeight, top + barHeight, left);
+ 	}
+ 
+diff --git a/src/vs/sessions/browser/parts/sessionsPart.ts b/src/vs/sessions/browser/parts/sessionsPart.ts
+index 65c5c9cca0e..b86e15e993d 100644
+--- a/src/vs/sessions/browser/parts/sessionsPart.ts
++++ b/src/vs/sessions/browser/parts/sessionsPart.ts
+@@ -15,7 +15,7 @@ import { LayoutPriority } from '../../../base/browser/ui/splitview/splitview.js'
+ import { Direction, SerializableGrid, Sizing } from '../../../base/browser/ui/grid/grid.js';
+ import { Part } from '../../../workbench/browser/part.js';
+ import { ActiveSessionsContext, MultipleSessionsVisibleContext, SessionsFocusContext } from '../../common/contextkeys.js';
+-import { $, addDisposableGenericMouseDownListener, addDisposableListener, EventType, isAncestor, trackFocus } from '../../../base/browser/dom.js';
++import { $, addDisposableGenericMouseDownListener, addDisposableListener, EventType, getActiveElement, isAncestor, trackFocus } from '../../../base/browser/dom.js';
+ import { IActiveSession } from '../../services/sessions/common/sessionsManagement.js';
+ import { SessionView } from './sessionView.js';
+ import { DisposableStore } from '../../../base/common/lifecycle.js';
+@@ -35,6 +35,25 @@ interface IGridSlot {
+ 	boundSessionId: string | undefined;
+ }
+ 
++/**
++ * Decides whether active-session focus should be moved into `targetElement`.
++ * Focus is moved only when it would not steal focus from another surface:
++ * - `false` if focus already rests inside `targetElement` (no-op), otherwise
++ * - `true` only when focus currently rests on `<body>`/nothing (e.g. startup
++ *   restore) or already within `gridElement` (moving between grid leaves);
++ * - `false` when focus is held elsewhere (e.g. the sessions list or a dialog).
++ *
++ * Exported for unit testing; see {@link SessionsPart.focusSessionIfNotFocused}.
++ */
++export function shouldMoveActiveFocusInto(targetElement: HTMLElement, gridElement: HTMLElement | undefined, activeElement: Element | null): boolean {
++	if (isAncestor(activeElement, targetElement)) {
++		return false;
++	}
++	const focusOnBody = activeElement === null || activeElement === activeElement.ownerDocument.body;
++	const focusInGrid = isAncestor(activeElement, gridElement ?? null);
++	return focusOnBody || focusInGrid;
++}
++
+ export class SessionsPart extends Part {
+ 
+ 	override readonly minimumWidth: number = 300;
+@@ -165,11 +184,17 @@ export class SessionsPart extends Part {
+ 	 * the number of visible sessions changes, and rebinds each slot to its
+ 	 * session by position via {@link SessionView.openSession}.
+ 	 */
+-	updateVisibleSessions(visible: readonly (IActiveSession | undefined)[], active: IActiveSession | undefined): void {
++	updateVisibleSessions(visible: readonly (IActiveSession | undefined)[], active: IActiveSession | undefined, restoring: boolean = false): void {
+ 		if (!this._gridWidget) {
+ 			return;
+ 		}
+ 
++		// While restoring real sessions on startup the visibility model is still
++		// empty; hide the grid (which would otherwise show the empty new-session
++		// view) so it does not flash before the restored sessions are laid out.
++		const hasRealSession = visible.some(s => s !== undefined);
++		this._setContentHidden(restoring && !hasRealSession);
++
+ 		// Always keep at least one slot (a placeholder when no sessions are visible).
+ 		const desiredCount = Math.max(visible.length, 1);
+ 
+@@ -221,6 +246,15 @@ export class SessionsPart extends Part {
+ 		this._multipleSessionsVisibleKey.set(visible.length > 1);
+ 	}
+ 
++	/**
++	 * Hides or shows the grid content (the session views) without affecting the
++	 * progress bar pinned above it. Used to keep the empty new-session view from
++	 * flashing while sessions are being restored on startup.
++	 */
++	private _setContentHidden(hidden: boolean): void {
++		this._gridWidget?.element.classList.toggle('restoring', hidden);
++	}
++
+ 	/**
+ 	 * Pushes the grid's current maximized state into each {@link SessionView} so
+ 	 * its scoped `sessionIsMaximized` context key (used by toolbar actions) is
+@@ -285,6 +319,27 @@ export class SessionsPart extends Part {
+ 		slot.view.focus();
+ 	}
+ 
++	/**
++	 * Like {@link focusSession}, but only moves focus when doing so would not
++	 * steal it from another surface. Used to follow active-session changes
++	 * (open / switch / restore) without yanking focus away from e.g. the
++	 * sessions list when the active session changes incidentally (such as a
++	 * fallback after deleting a session). Focus is moved only when:
++	 * - it is not already inside the target session view (otherwise no-op), and
++	 * - it currently rests on `<body>`/nothing (startup restore) or already
++	 *   within the grid (moving between leaves).
++	 * Deliberate opens originating elsewhere move focus via their own explicit
++	 * {@link focusSession} call.
++	 */
++	focusSessionIfNotFocused(sessionId: string | undefined): void {
++		const slot = this._slots.find(s => s.boundSessionId === sessionId);
++		if (!slot || !shouldMoveActiveFocusInto(slot.view.element, this._gridWidget?.element, getActiveElement())) {
++			return;
++		}
++		this._revealView(slot.view);
++		slot.view.focus();
++	}
++
+ 	/**
+ 	 * Ensures the given view is fully visible within the grid. The grid clips its
+ 	 * leaves (`overflow: hidden`) and lays them out side by side; when there are
+diff --git a/src/vs/sessions/browser/parts/sessionsPartService.ts b/src/vs/sessions/browser/parts/sessionsPartService.ts
+index 60a4bbfa343..dc80aa89bdb 100644
+--- a/src/vs/sessions/browser/parts/sessionsPartService.ts
++++ b/src/vs/sessions/browser/parts/sessionsPartService.ts
+@@ -3,7 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { Disposable } from '../../../base/common/lifecycle.js';
++import { Disposable, IDisposable, MutableDisposable } from '../../../base/common/lifecycle.js';
+ import { createDecorator, IInstantiationService } from '../../../platform/instantiation/common/instantiation.js';
+ import { InstantiationType, registerSingleton } from '../../../platform/instantiation/common/extensions.js';
+ import { getClientArea } from '../../../base/browser/dom.js';
+@@ -12,7 +12,8 @@ import { SessionsPart } from './sessionsPart.js';
+ import { MobileSessionsPart } from './mobile/mobileSessionsPart.js';
+ import { SessionView } from './sessionView.js';
+ import { IActiveSession, ISessionsManagementService } from '../../services/sessions/common/sessionsManagement.js';
+-import { autorun } from '../../../base/common/observable.js';
++import { autorun, observableValue } from '../../../base/common/observable.js';
++import { disposableTimeout } from '../../../base/common/async.js';
+ import { IProgressIndicator } from '../../../platform/progress/common/progress.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
+ 
+@@ -32,11 +33,28 @@ export interface ISessionsPartService {
+ 
+ 	/**
+ 	 * Wires the part to the {@link ISessionsManagementService} so that changes to
+-	 * the active session are reflected in the UI. Must be called after the part
+-	 * has been added to the DOM via {@link SessionsPart.create}.
++	 * the visible and active sessions are reflected in the UI (including moving
++	 * focus into the active session when it changes). Must be called after the
++	 * part has been added to the DOM via {@link SessionsPart.create}.
+ 	 */
+ 	init(): void;
+ 
++	/**
++	 * Marks the start of the on-startup session restore. While restoring, the
++	 * part suppresses the empty new-session view so it does not flash before the
++	 * persisted sessions are laid out. The workbench brackets its call to
++	 * {@link ISessionsManagementService.restoreVisibleSessions} with this and
++	 * {@link endSessionRestore}. A safety timeout ensures the new-session view is
++	 * never suppressed indefinitely if a persisted session never resurfaces.
++	 */
++	beginSessionRestore(): void;
++
++	/**
++	 * Marks the end of the on-startup session restore (see
++	 * {@link beginSessionRestore}), allowing the empty new-session view to show.
++	 */
++	endSessionRestore(): void;
++
+ 	/**
+ 	 * Toggles the maximized state of the session view hosting the given session
+ 	 * in the sessions part's grid.
+@@ -86,6 +104,17 @@ export class SessionsParts extends Disposable implements ISessionsPartService {
+ 	private readonly _onDidToggleMaximizeSession = this._register(new Emitter<IToggleMaximizeSessionEvent>());
+ 	readonly onDidToggleMaximizeSession: Event<IToggleMaximizeSessionEvent> = this._onDidToggleMaximizeSession.event;
+ 
++	/**
++	 * `true` while the on-startup restore is in progress. View-owned UI state
++	 * used to suppress the empty new-session view until the restored sessions
++	 * are laid out (see {@link beginSessionRestore}).
++	 */
++	private readonly _restoring = observableValue<boolean>(this, false);
++
++	/** Safety net so the new-session view is never suppressed indefinitely. */
++	private readonly _restoreSuppressTimeout = this._register(new MutableDisposable<IDisposable>());
++
++	private _focusedActiveSessionId: string | undefined | null = null;
+ 	constructor(
+ 		@IInstantiationService instantiationService: IInstantiationService,
+ 		@ISessionsManagementService private readonly sessionsManagementService: ISessionsManagementService
+@@ -105,7 +134,21 @@ export class SessionsParts extends Disposable implements ISessionsPartService {
+ 		this._register(autorun(reader => {
+ 			const visible = this.sessionsManagementService.visibleSessions.read(reader);
+ 			const active = this.sessionsManagementService.activeSession.read(reader);
+-			this._mainPart.updateVisibleSessions(visible, active);
++			const restoring = this._restoring.read(reader);
++			this._mainPart.updateVisibleSessions(visible, active, restoring);
++
++			// Move keyboard focus into the active session whenever it changes
++			// (e.g. after opening, switching to, or restoring a session) so the
++			// user can start typing immediately. This is done after the grid has
++			// reconciled above so the target slot exists. The focus is guarded so
++			// a session the user is already interacting with is never re-focused
++			// (which would steal focus from the clicked element), and the id check
++			// ensures unrelated visibility updates do not move focus.
++			const activeId = active?.sessionId;
++			if (activeId !== this._focusedActiveSessionId) {
++				this._focusedActiveSessionId = activeId;
++				this._mainPart.focusSessionIfNotFocused(activeId);
++			}
+ 		}));
+ 
+ 		// When a session view in the grid receives focus, promote that session to
+@@ -119,6 +162,18 @@ export class SessionsParts extends Disposable implements ISessionsPartService {
+ 		}));
+ 	}
+ 
++	beginSessionRestore(): void {
++		this._restoring.set(true, undefined);
++		// Never suppress the new-session view forever if a persisted session
++		// never resurfaces (e.g. it was deleted while the window was closed).
++		this._restoreSuppressTimeout.value = disposableTimeout(() => this._restoring.set(false, undefined), 5000);
++	}
++
++	endSessionRestore(): void {
++		this._restoreSuppressTimeout.clear();
++		this._restoring.set(false, undefined);
++	}
++
+ 	toggleMaximizeSession(session: IActiveSession | undefined): void {
+ 		if (!session) {
+ 			this._mainPart.toggleMaximizeSession(undefined);
+diff --git a/src/vs/sessions/browser/parts/titlebarPart.ts b/src/vs/sessions/browser/parts/titlebarPart.ts
+index da648497315..8f92e542f8f 100644
+--- a/src/vs/sessions/browser/parts/titlebarPart.ts
++++ b/src/vs/sessions/browser/parts/titlebarPart.ts
+@@ -16,7 +16,7 @@ import { DisposableStore } from '../../../base/common/lifecycle.js';
+ import { IThemeService } from '../../../platform/theme/common/themeService.js';
+ import { agentsBackground, agentsPanelForeground } from '../../common/theme.js';
+ import { isMacintosh, isWeb, isNative, platformLocale } from '../../../base/common/platform.js';
+-import { EventType, EventHelper, append, $, addDisposableListener, prepend, getWindow, getWindowId, getContentWidth } from '../../../base/browser/dom.js';
++import { EventType, EventHelper, append, $, addDisposableListener, prepend, getWindow, getWindowId } from '../../../base/browser/dom.js';
+ import { IInstantiationService } from '../../../platform/instantiation/common/instantiation.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
+ import { IStorageService } from '../../../platform/storage/common/storage.js';
+@@ -88,9 +88,6 @@ export class TitlebarPart extends Part implements ITitlebarPart {
+ 	get rightContainer(): HTMLElement { return this.rightContent; }
+ 	get rightWindowControlsContainer(): HTMLElement | undefined { return this.windowControlsContainer; }
+ 
+-	private sideBarPartResizeObserver: ResizeObserver | undefined;
+-	private leftToolbarContentWidth: number = 0;
+-	private lastSideBarWidth: number = 0;
+ 	private leftSpacerWidth: number = 0;
+ 
+ 	private readonly titleBarStyle: TitlebarStyle;
+@@ -181,7 +178,6 @@ export class TitlebarPart extends Part implements ITitlebarPart {
+ 				this._register(onDidChangeFullscreen(windowId => {
+ 					if (windowId === getWindowId(mainWindow)) {
+ 						updateSpacerVisibility();
+-						this.updateLeftContentWidth();
+ 					}
+ 				}));
+ 			} else if (getWindowControlsStyle(this.configurationService) === WindowControlsStyle.HIDDEN) {
+@@ -200,17 +196,23 @@ export class TitlebarPart extends Part implements ITitlebarPart {
+ 
+ 		// Left toolbar (driven by Menus.TitleBarLeft, rendered after window controls via CSS order)
+ 		this.leftToolbarContainer = append(this.leftContent, $('div.left-toolbar-container'));
+-		const leftToolbar = this._register(this.instantiationService.createInstance(MenuWorkbenchToolBar, this.leftToolbarContainer, Menus.TitleBarLeftLayout, {
++		this._register(this.instantiationService.createInstance(MenuWorkbenchToolBar, this.leftToolbarContainer, Menus.TitleBarLeftLayout, {
+ 			contextMenu: Menus.TitleBarContext,
+ 			telemetrySource: 'titlePart.left',
+ 			hiddenItemStrategy: HiddenItemStrategy.NoHide,
+ 			toolbarOptions: { primaryGroup: () => true },
+ 		}));
+-		this.leftToolbarContentWidth = getContentWidth(this.leftToolbarContainer);
+-		this.updateLeftContentWidth();
+-		this._register(leftToolbar.onDidChangeMenuItems(() => {
+-			this.leftToolbarContentWidth = getContentWidth(this.leftToolbarContainer);
+-			this.updateLeftContentWidth();
++
++		// Center section: [nav toolbar] [command center box] [actions toolbar]
++		// All live inside .titlebar-center so the cluster is window-centered.
++
++		// Navigation toolbar (Back/Forward), rendered left of the command center.
++		const centerNavContainer = append(this.centerContent, $('div.titlebar-actions-container.titlebar-center-nav-container'));
++		this._register(this.instantiationService.createInstance(MenuWorkbenchToolBar, centerNavContainer, Menus.TitleBarCenterLeft, {
++			contextMenu: Menus.TitleBarContext,
++			hiddenItemStrategy: HiddenItemStrategy.NoHide,
++			telemetrySource: 'titlePart.centerLeft',
++			toolbarOptions: { primaryGroup: () => true },
+ 		}));
+ 
+ 		// Center toolbar - command center (renders session picker via IActionViewItemService)
+@@ -229,6 +231,15 @@ export class TitlebarPart extends Part implements ITitlebarPart {
+ 			}
+ 		}));
+ 
++		// Actions toolbar (Open in VS Code), rendered right of the command center.
++		const centerActionsContainer = append(this.centerContent, $('div.titlebar-actions-container.titlebar-center-actions-container'));
++		this._register(this.instantiationService.createInstance(MenuWorkbenchToolBar, centerActionsContainer, Menus.TitleBarCenterRight, {
++			contextMenu: Menus.TitleBarContext,
++			hiddenItemStrategy: HiddenItemStrategy.NoHide,
++			telemetrySource: 'titlePart.centerRight',
++			toolbarOptions: { primaryGroup: () => true },
++		}));
++
+ 		// Right toolbar (driven by Menus.TitleBarRightLayout - includes layout actions)
+ 		const rightToolbarContainer = prepend(this.rightContent, $('div.titlebar-actions-container.titlebar-right-layout-container'));
+ 		this._register(this.instantiationService.createInstance(MenuWorkbenchToolBar, rightToolbarContainer, Menus.TitleBarRightLayout, {
+@@ -296,36 +307,6 @@ export class TitlebarPart extends Part implements ITitlebarPart {
+ 	override layout(width: number, height: number): void {
+ 		this.updateLayout();
+ 		super.layoutContents(width, height);
+-		this.installSideBarPartResizeObserver();
+-	}
+-
+-	private installSideBarPartResizeObserver(): void {
+-		if (this.sideBarPartResizeObserver) {
+-			return;
+-		}
+-
+-		const sideBarContainer = this.layoutService.getContainer(getWindow(this.element), Parts.SIDEBAR_PART);
+-		if (!sideBarContainer) {
+-			return;
+-		}
+-
+-		this.sideBarPartResizeObserver = new ResizeObserver(entries => {
+-			this.lastSideBarWidth = entries[0].contentRect.width;
+-			this.updateLeftContentWidth();
+-		});
+-		this.sideBarPartResizeObserver.observe(sideBarContainer);
+-		this._register({ dispose: () => this.sideBarPartResizeObserver?.disconnect() });
+-	}
+-
+-	private getLeftContentWidth(): number {
+-		if (this.leftToolbarContentWidth === 0) {
+-			this.leftToolbarContentWidth = getContentWidth(this.leftToolbarContainer);
+-		}
+-		return this.leftToolbarContentWidth + this.leftSpacerWidth;
+-	}
+-
+-	private updateLeftContentWidth(): void {
+-		this.leftContent.style.width = `${Math.max(this.getLeftContentWidth(), this.lastSideBarWidth)}px`;
+ 	}
+ 
+ 	private updateLayout(): void {
+diff --git a/src/vs/sessions/browser/workbench.ts b/src/vs/sessions/browser/workbench.ts
+index db1d3ab673d..7fd13834910 100644
+--- a/src/vs/sessions/browser/workbench.ts
++++ b/src/vs/sessions/browser/workbench.ts
+@@ -947,9 +947,15 @@ export class Workbench extends Disposable implements IAgentWorkbenchLayoutServic
+ 		// Restore parts (open default view containers)
+ 		this.restoreParts();
+ 
+-		// Restore the last active session (progress is shown inside the service).
+-		void this.sessionsManagementService.restoreLastActiveSession().catch(e => {
+-			this.logService.error('[Workbench] restoreLastActiveSession failed', e);
++		// Restore the sessions that were visible in the grid. The part is told to
++		// suppress the empty new-session view while restore runs so it does not
++		// flash before the persisted sessions are laid out; load progress is then
++		// shown per session view as each chat model loads.
++		this.sessionsPartService.beginSessionRestore();
++		void this.sessionsManagementService.restoreVisibleSessions().catch(e => {
++			this.logService.error('[Workbench] restoreVisibleSessions failed', e);
++		}).finally(() => {
++			this.sessionsPartService.endSessionRestore();
+ 		});
+ 
+ 		// Set lifecycle phase to `Restored`
+diff --git a/src/vs/sessions/contrib/chat/browser/chatView.ts b/src/vs/sessions/contrib/chat/browser/chatView.ts
+index 21c95021ce7..c564aa57191 100644
+--- a/src/vs/sessions/contrib/chat/browser/chatView.ts
++++ b/src/vs/sessions/contrib/chat/browser/chatView.ts
+@@ -174,7 +174,7 @@ export class ChatView extends AbstractChatView {
+ 		this._loadCts.value = cts;
+ 		const token = cts.token;
+ 
+-		this.chatService.acquireOrLoadSession(resource, ChatAgentLocation.Chat, token, 'ChatView').then(ref => {
++		const loadPromise = this.chatService.acquireOrLoadSession(resource, ChatAgentLocation.Chat, token, 'ChatView').then(ref => {
+ 			if (token.isCancellationRequested || !ref) {
+ 				ref?.dispose();
+ 				return;
+@@ -190,6 +190,11 @@ export class ChatView extends AbstractChatView {
+ 				this._currentChatResource = undefined;
+ 			}
+ 		});
++
++		// Surface progress on this leaf's own bar while the chat model loads,
++		// matching how each editor group shows progress independently. The short
++		// delay avoids flashing the bar for fast cached loads.
++		this.showProgressWhile(loadPromise, 800);
+ 	}
+ 
+ 	private _updateWidgetLockState(sessionType: string): void {
+diff --git a/src/vs/sessions/contrib/chat/browser/runScriptAction.ts b/src/vs/sessions/contrib/chat/browser/runScriptAction.ts
+index f8cc894eb28..271d5c1db95 100644
+--- a/src/vs/sessions/contrib/chat/browser/runScriptAction.ts
++++ b/src/vs/sessions/contrib/chat/browser/runScriptAction.ts
+@@ -177,7 +177,7 @@ export class RunScriptContribution extends Disposable implements IWorkbenchContr
+ 	private _registerActionViewItemProvider(): void {
+ 		const that = this;
+ 		this._register(this._actionViewItemService.register(
+-			Menus.TitleBarSessionMenu,
++			Menus.TitleBarCenterRight,
+ 			RunScriptDropdownMenuId,
+ 			(action, options, instantiationService) => {
+ 				if (!(action instanceof SubmenuItemAction)) {
+@@ -837,14 +837,15 @@ class ChevronActionWidgetDropdown extends ActionWidgetDropdownActionViewItem {
+ 	}
+ }
+ 
+-// Register the Run split button submenu on the workbench title bar (background sessions only)
+-MenuRegistry.appendMenuItem(Menus.TitleBarSessionMenu, {
++// Register the Run split button submenu on the workbench title bar (background sessions only).
++// Placed in the center-right toolbar, immediately before the "Open in VS Code" action (order 7).
++MenuRegistry.appendMenuItem(Menus.TitleBarCenterRight, {
+ 	submenu: RunScriptDropdownMenuId,
+ 	isSplitButton: true,
+ 	title: localize2('run', "Run"),
+ 	icon: Codicon.play,
+ 	group: 'navigation',
+-	order: 8,
++	order: 6,
+ 	when: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated(), ActiveSessionWorkspaceIsVirtualContext.toNegated())
+ });
+ 
+@@ -858,9 +859,9 @@ class RunScriptNotAvailableAction extends Action2 {
+ 			icon: Codicon.play,
+ 			precondition: ContextKeyExpr.false(),
+ 			menu: [{
+-				id: Menus.TitleBarSessionMenu,
++				id: Menus.TitleBarCenterRight,
+ 				group: 'navigation',
+-				order: 8,
++				order: 6,
+ 				when: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated(), ActiveSessionWorkspaceIsVirtualContext)
+ 			}]
+ 		});
+diff --git a/src/vs/sessions/contrib/chat/electron-browser/chat.contribution.ts b/src/vs/sessions/contrib/chat/electron-browser/chat.contribution.ts
+index 0cb84dd0593..2b9c231e469 100644
+--- a/src/vs/sessions/contrib/chat/electron-browser/chat.contribution.ts
++++ b/src/vs/sessions/contrib/chat/electron-browser/chat.contribution.ts
+@@ -62,7 +62,7 @@ class SelectAgentsFolderContribution extends Disposable implements IWorkbenchCon
+ 				.catch(err => this.logService.error('[AgentsHandoff] handleOpenIntent failed', err));
+ 
+ 			if (preferredOnly) {
+-				// Wait for the workbench's own restoreLastActiveSession to
++				// Wait for the workbench's own restoreVisibleSessions to
+ 				// finish (which would otherwise overwrite our pick by
+ 				// reactivating a prior session), then drop the active session
+ 				// so the session-type picker re-reads the freshly stored
+diff --git a/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSessionChangesets.ts b/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSessionChangesets.ts
+index d34ee488e72..f6ad18e5259 100644
+--- a/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSessionChangesets.ts
++++ b/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSessionChangesets.ts
+@@ -3,14 +3,18 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { constObservable, derived, derivedObservableWithCache, derivedOpts, IObservable, observableFromEvent } from '../../../../../base/common/observable.js';
++import { constObservable, derived, derivedObservableWithCache, derivedOpts, IObservable, observableFromEvent, observableValue } from '../../../../../base/common/observable.js';
++import { isEqual } from '../../../../../base/common/resources.js';
+ import { URI } from '../../../../../base/common/uri.js';
+-import { ChangesetStatus, ChangesetSummary, StateComponents } from '../../../../../platform/agentHost/common/state/sessionState.js';
++import { localize } from '../../../../../nls.js';
++import { buildCompareTurnsChangesetUri, buildTurnChangesetUri, BASELINE_TURN_ID } from '../../../../../platform/agentHost/common/changesetUri.js';
++import { ChangesetStatus, ChangesetSummary, StateComponents, type ChangesetState, type Turn } from '../../../../../platform/agentHost/common/state/sessionState.js';
+ import { ISessionChangeset, ISessionFileChange, sessionFileChangesEqual } from '../../../../services/sessions/common/session.js';
+ import { changesetFilesToChanges } from './agentHostDiffs.js';
+ import { IAgentHostAdapterOptions } from './baseAgentHostSessionsProvider.js';
+ 
+ export function createChangesets(
++	sessionUri: URI,
+ 	options: IAgentHostAdapterOptions,
+ 	isActiveSessionObs: IObservable<boolean>,
+ 	changesets: readonly ChangesetSummary[] | undefined
+@@ -23,66 +27,69 @@ export function createChangesets(
+ 	// otherwise just the first one. This should be the "Branch Changes"
+ 	// changeset.
+ 	const defaultChangeset = changesets.find(c => !c.uriTemplate.includes('{')) ?? changesets[0];
+-
+-	return changesets.map(changeset => {
++	const builtChangesets: ISessionChangeset[] = changesets.map(changeset => {
+ 		const isDefault = changeset === defaultChangeset;
+-		return options.instantiationService.createInstance(AgentHostChangeset, options, isActiveSessionObs, {
++		return options.instantiationService.createInstance(AgentHostCatalogChangeset, options, isActiveSessionObs, {
+ 			...changeset, isDefault
+ 		});
+ 	});
+-}
+-
+-export class AgentHostChangeset implements ISessionChangeset {
+-	readonly id: string;
+-
+-	private _label: string;
+-	get label(): string { return this._label; }
+-
+-	private _description?: string;
+-	get description(): string | undefined { return this._description; }
+ 
+-	readonly isEnabled: IObservable<boolean>;
+-	readonly isDefault: IObservable<boolean>;
+-	readonly isLoadingChanges: IObservable<boolean>;
+-	readonly changes: IObservable<readonly ISessionFileChange[]>;
+-
+-	readonly originalCheckpointRef: IObservable<string | undefined>;
+-	readonly modifiedCheckpointRef: IObservable<string | undefined>;
+-
+-	constructor(
+-		options: IAgentHostAdapterOptions,
+-		isActiveSessionObs: IObservable<boolean>,
+-		changesetSummary: ChangesetSummary & { isDefault: boolean },
+-	) {
+-		this.id = changesetSummary.label;
+-		this._label = changesetSummary.label;
+-		this._description = changesetSummary.description;
++	builtChangesets.push(
++		options.instantiationService.createInstance(AgentHostAllChangesChangeset, sessionUri, options, isActiveSessionObs),
++		options.instantiationService.createInstance(AgentHostLastTurnChangesChangeset, sessionUri, options, isActiveSessionObs),
++	);
+ 
+-		this.isEnabled = constObservable(true);
+-		this.isDefault = constObservable(changesetSummary.isDefault);
++	return builtChangesets;
++}
+ 
+-		this.originalCheckpointRef = constObservable(undefined);
+-		this.modifiedCheckpointRef = constObservable(undefined);
++function createActiveSessionSubscriptionObs<TValue>(
++	options: IAgentHostAdapterOptions,
++	isActiveSessionObs: IObservable<boolean>,
++	component: StateComponents,
++	resourceObs: IObservable<URI | undefined>,
++): IObservable<IObservable<TValue | Error | undefined>> {
++	return derived(reader => {
++		const connection = options.getConnection();
++		if (!connection) {
++			return constObservable(undefined);
++		}
++
++		const resource = resourceObs.read(reader);
++		if (!resource) {
++			return constObservable(undefined);
++		}
++
++		const isActiveSession = isActiveSessionObs.read(reader);
++		if (!isActiveSession) {
++			return constObservable(undefined);
++		}
++
++		const subscriptionRef = connection.getSubscription(component, resource);
++		reader.store.add(subscriptionRef);
++
++		return observableFromEvent(subscriptionRef.object.onDidChange,
++			() => subscriptionRef.object.value as TValue | Error | undefined);
++	});
++}
+ 
+-		const changesetStateObs = derived(reader => {
+-			const connection = options.getConnection();
+-			if (!connection) {
+-				return constObservable(undefined);
+-			}
++abstract class AbstractAgentHostChangeset implements ISessionChangeset {
++	abstract readonly id: string;
++	abstract readonly label: string;
++	abstract readonly description: string | undefined;
+ 
+-			const isActiveSession = isActiveSessionObs.read(reader);
+-			if (!isActiveSession) {
+-				return constObservable(undefined);
+-			}
++	abstract readonly isEnabled: IObservable<boolean>;
++	abstract readonly isDefault: IObservable<boolean>;
+ 
+-			const subscriptionRef = connection.getSubscription(StateComponents.Changeset, URI.parse(changesetSummary.uriTemplate));
+-			reader.store.add(subscriptionRef);
++	readonly originalCheckpointRef = observableValue(this, undefined);
++	readonly modifiedCheckpointRef = observableValue(this, undefined);
+ 
+-			return observableFromEvent(subscriptionRef.object.onDidChange, () => subscriptionRef.object.value);
+-		});
++	readonly isLoadingChanges: IObservable<boolean>;
++	readonly changes: IObservable<readonly ISessionFileChange[]>;
++	protected abstract readonly changesetStateObs: IObservable<IObservable<ChangesetState | Error | undefined>>;
+ 
++	constructor(options: IAgentHostAdapterOptions) {
+ 		this.isLoadingChanges = derived(reader => {
+-			const changesetState = changesetStateObs.read(reader).read(reader);
++			const changesetState = this.changesetStateObs.read(reader).read(reader);
+ 			if (!changesetState || changesetState instanceof Error) {
+ 				return false;
+ 			}
+@@ -90,7 +97,7 @@ export class AgentHostChangeset implements ISessionChangeset {
+ 		});
+ 
+ 		const changesObs = derivedObservableWithCache<readonly ISessionFileChange[] | undefined>(this, (reader, lastValue) => {
+-			const changesetState = changesetStateObs.read(reader).read(reader);
++			const changesetState = this.changesetStateObs.read(reader).read(reader);
+ 			if (!changesetState || changesetState instanceof Error) {
+ 				return [];
+ 			}
+@@ -113,9 +120,134 @@ export class AgentHostChangeset implements ISessionChangeset {
+ 			return changesObs.read(reader) ?? [];
+ 		});
+ 	}
++}
++
++export class AgentHostCatalogChangeset extends AbstractAgentHostChangeset {
++	readonly id: string;
++
++	private _label: string;
++	get label(): string { return this._label; }
++
++	private _description?: string;
++	get description(): string | undefined { return this._description; }
++
++	readonly isEnabled = constObservable(true);
++	readonly isDefault: IObservable<boolean>;
++
++	protected override readonly changesetStateObs: IObservable<IObservable<ChangesetState | Error | undefined>>;
++
++	constructor(
++		options: IAgentHostAdapterOptions,
++		isActiveSessionObs: IObservable<boolean>,
++		changesetSummary: ChangesetSummary & { isDefault: boolean },
++	) {
++		super(options);
++
++		this.changesetStateObs = createActiveSessionSubscriptionObs<ChangesetState>(
++			options,
++			isActiveSessionObs,
++			StateComponents.Changeset,
++			constObservable(URI.parse(changesetSummary.uriTemplate)),
++		);
++
++		this.id = changesetSummary.label;
++		this._label = changesetSummary.label;
++		this._description = changesetSummary.description;
++
++		this.isDefault = constObservable(changesetSummary.isDefault);
++	}
+ 
+ 	update(changesetSummary: ChangesetSummary): void {
+ 		this._label = changesetSummary.label;
+ 		this._description = changesetSummary.description;
+ 	}
+ }
++
++abstract class AbstractAgentHostTurnCompareChangeset extends AbstractAgentHostChangeset {
++	readonly category = 'turn-compare-changesets';
++
++	override readonly isEnabled: IObservable<boolean>;
++	override readonly isDefault = constObservable(false);
++
++	protected readonly changesetStateObs: IObservable<IObservable<ChangesetState | Error | undefined>>;
++
++	constructor(
++		sessionUri: URI,
++		options: IAgentHostAdapterOptions,
++		isActiveSessionObs: IObservable<boolean>,
++		resolveChangesetUri: (turnIdsObs: IObservable<readonly string[] | undefined>) => IObservable<URI | undefined>,
++	) {
++		super(options);
++
++		const sessionStateObs = createActiveSessionSubscriptionObs<{ turns: readonly Turn[] }>(
++			options,
++			isActiveSessionObs,
++			StateComponents.Session,
++			constObservable(sessionUri),
++		);
++
++		const turnIdsObs = derived(reader => {
++			const sessionState = sessionStateObs.read(reader).read(reader);
++			if (!sessionState || sessionState instanceof Error) {
++				return undefined;
++			}
++			return sessionState.turns.map(turn => turn.id);
++		});
++
++		const changesetUriObs = resolveChangesetUri(turnIdsObs);
++
++		this.changesetStateObs = createActiveSessionSubscriptionObs<ChangesetState>(
++			options,
++			isActiveSessionObs,
++			StateComponents.Changeset,
++			changesetUriObs,
++		);
++
++		this.isEnabled = derived(reader => changesetUriObs.read(reader) !== undefined);
++	}
++}
++
++class AgentHostAllChangesChangeset extends AbstractAgentHostTurnCompareChangeset {
++	readonly id = 'All Changes';
++	readonly label = localize('allChanges', "All Changes");
++	readonly description = localize('allChangesDescription', "Show all changes made in this session");
++
++	constructor(
++		sessionUri: URI,
++		options: IAgentHostAdapterOptions,
++		isActiveSessionObs: IObservable<boolean>,
++	) {
++		super(sessionUri, options, isActiveSessionObs, turnIdsObs =>
++			derivedOpts({ equalsFn: isEqual }, reader => {
++				const modifiedTurnId = turnIdsObs.read(reader)?.at(-1);
++				if (!modifiedTurnId) {
++					return undefined;
++				}
++
++				const uri = buildCompareTurnsChangesetUri(sessionUri.toString(), BASELINE_TURN_ID, modifiedTurnId);
++				return uri ? URI.parse(uri) : undefined;
++			}));
++	}
++}
++
++class AgentHostLastTurnChangesChangeset extends AbstractAgentHostTurnCompareChangeset {
++	readonly id = 'Last Turn Changes';
++	readonly label = localize('lastTurnChanges', "Last Turn Changes");
++	readonly description = localize('lastTurnChangesDescription', "Show only changes made in the last turn");
++
++	constructor(
++		sessionUri: URI,
++		options: IAgentHostAdapterOptions,
++		isActiveSessionObs: IObservable<boolean>,
++	) {
++		super(sessionUri, options, isActiveSessionObs, turnIdsObs =>
++			derivedOpts({ equalsFn: isEqual }, reader => {
++				const lastTurnId = turnIdsObs.read(reader)?.at(-1);
++				if (!lastTurnId) {
++					return undefined;
++				}
++				const uri = buildTurnChangesetUri(sessionUri.toString(), lastTurnId);
++				return uri ? URI.parse(uri) : undefined;
++			}));
++	}
++}
+diff --git a/src/vs/sessions/contrib/providers/agentHost/browser/baseAgentHostSessionsProvider.ts b/src/vs/sessions/contrib/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+index 074538621f5..1b31b2e8e77 100644
+--- a/src/vs/sessions/contrib/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
++++ b/src/vs/sessions/contrib/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+@@ -45,7 +45,7 @@ import { ISendRequestOptions, ISessionChangeEvent } from '../../../../services/s
+ import { IGitHubService } from '../../../github/browser/githubService.js';
+ import { computePullRequestIcon } from '../../../github/common/types.js';
+ import { changesetFilesToChanges, mapProtocolStatus } from './agentHostDiffs.js';
+-import { AgentHostChangeset, createChangesets } from './agentHostSessionChangesets.js';
++import { AgentHostCatalogChangeset, createChangesets } from './agentHostSessionChangesets.js';
+ 
+ const STORAGE_KEY_REMEMBERED_SESSION_CONFIG_VALUES = 'sessions.agentHost.sessionConfigPicker.selectedValues';
+ const UNSAFE_SESSION_CONFIG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+@@ -318,14 +318,14 @@ export class AgentHostSessionAdapter implements ISession {
+ 		this.setChangesSummary(metadata.changesets);
+ 
+ 		const sessionUri = AgentSession.uri(this.sessionType, rawId);
+-		const { changesSummary, changes } = this._createChangesObservable(sessionUri, isActiveSessionObs);
++		const { changesSummary, changes } = this._createChangesObs(sessionUri, isActiveSessionObs);
+ 		this.changesSummary = changesSummary;
+ 		this.changes = changes;
+ 
+ 		// Set the changesets from the catalogue. When the session is active,
+ 		// the changesets will be updated as some changeset details are being
+ 		// provided async (ex: description).
+-		this.changesets = constObservable(createChangesets(this._options, isActiveSessionObs, metadata.changesets));
++		this.changesets = constObservable(createChangesets(sessionUri, this._options, isActiveSessionObs, metadata.changesets));
+ 
+ 		const mainChat: IChat = {
+ 			resource: this.resource,
+@@ -346,7 +346,7 @@ export class AgentHostSessionAdapter implements ISession {
+ 		this.chats = this.mainChat.map(c => [c]);
+ 	}
+ 
+-	private _createChangesObservable(sessionUri: URI, isActiveSessionObs: IObservable<boolean>): {
++	private _createChangesObs(sessionUri: URI, isActiveSessionObs: IObservable<boolean>): {
+ 		changesSummary: IObservable<ISessionChangesSummary | undefined>;
+ 		changes: IObservable<readonly (IChatSessionFileChange | IChatSessionFileChange2)[]>;
+ 	} {
+@@ -550,7 +550,7 @@ export class AgentHostSessionAdapter implements ISession {
+ 			const existingChangeset = existingChangesets
+ 				.find(c => c.label === changeset.label);
+ 
+-			if (!(existingChangeset instanceof AgentHostChangeset)) {
++			if (!(existingChangeset instanceof AgentHostCatalogChangeset)) {
+ 				continue;
+ 			}
+ 
+diff --git a/src/vs/sessions/contrib/sessions/browser/media/sessionsTitleBarWidget.css b/src/vs/sessions/contrib/sessions/browser/media/sessionsTitleBarWidget.css
+index a8fbc694f65..ed3be15395a 100644
+--- a/src/vs/sessions/contrib/sessions/browser/media/sessionsTitleBarWidget.css
++++ b/src/vs/sessions/contrib/sessions/browser/media/sessionsTitleBarWidget.css
+@@ -15,15 +15,18 @@
+ 
+ .command-center .agent-sessions-titlebar-container {
+ 	display: flex;
+-	flex: 1;
++	flex: 0 1 auto;
+ 	flex-direction: row;
+ 	flex-wrap: nowrap;
+ 	align-items: center;
+ 	justify-content: flex-start;
+ 	min-width: 0;
+-	margin-left: 16px;
++	width: 38vw;
++	max-width: 600px;
+ 	height: 22px;
+-	border-radius: 4px;
++	border: 1px solid var(--vscode-commandCenter-border);
++	background-color: transparent;
++	border-radius: var(--vscode-cornerRadius-medium);
+ 	-webkit-app-region: no-drag;
+ 	overflow: hidden;
+ 	color: var(--vscode-commandCenter-foreground);
+@@ -33,34 +36,36 @@
+ 	transition: opacity 120ms ease-out;
+ }
+ 
+-.agent-sessions-workbench:not(.nosidebar) .command-center .agent-sessions-titlebar-container {
+-	margin-left: 0;
++.command-center .agent-sessions-titlebar-container:hover {
++	color: var(--vscode-commandCenter-activeForeground);
++	background-color: var(--vscode-commandCenter-activeBackground);
++	border-color: var(--vscode-commandCenter-activeBorder);
+ }
+ 
+ .command-center .agent-sessions-titlebar-container.agent-sessions-titlebar-hidden {
+ 	flex: 0 1 0;
+ 	width: 0;
++	min-width: 0;
++	border-color: transparent;
++	background-color: transparent;
+ 	margin-left: 0;
+ 	opacity: 0;
+ 	pointer-events: none;
+ }
+ 
+-/* Session pill - clickable area for session picker */
++/* Session pill - clickable area for session picker, fills the command center box */
+ .command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-pill {
+ 	display: flex;
+ 	align-items: center;
+-	padding: 0 4px;
+-	border-radius: 4px;
++	flex: 1 1 auto;
++	padding: 0 8px;
+ 	min-width: 0;
+ 	max-width: 100%;
++	height: 100%;
+ 	cursor: pointer;
+ 	touch-action: manipulation;
+ }
+ 
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-pill:hover {
+-	background-color: var(--vscode-toolbar-hoverBackground);
+-}
+-
+ .command-center .agent-sessions-titlebar-container:focus {
+ 	outline: 1px solid var(--vscode-focusBorder);
+ 	outline-offset: -1px;
+@@ -84,65 +89,37 @@
+ 	font-size: 14px;
+ }
+ 
+-.command-center > .monaco-toolbar > .monaco-action-bar > .actions-container > .action-item:not(.disabled) > .action-label {
+-	color: var(--vscode-icon-foreground);
+-}
+-
+-/* Repository/worktree metadata. */
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-details {
+-	display: flex;
+-	align-items: center;
++/* Session title - primary label in the command center box. */
++.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-title {
+ 	flex: 0 1 auto;
+-	gap: 6px;
+-	min-width: 0;
+-	overflow: hidden;
+-	opacity: 0.7;
+-}
+-
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-repo {
+-	flex: 1 1 auto;
+ 	min-width: 0;
+ 	overflow: hidden;
+ 	text-overflow: ellipsis;
+ 	white-space: nowrap;
++	/* Match the VS Code window command center title which is dimmed. */
++	opacity: 0.6;
+ }
+ 
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-separator {
+-	&::before {
+-		content: '\00B7';
+-	}
+-}
+-
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-branch {
+-	display: flex;
+-	align-items: center;
+-	gap: 2px;
+-	flex-shrink: 0;
++/* Workspace name - secondary, dimmed label shown after the session title.
++	It must not be cropped: when space is tight the session title truncates
++	first while the workspace name stays fully visible. */
++.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-workspace {
++	flex: 0 0 auto;
+ 	white-space: nowrap;
+-
+-	.codicon {
+-		font-size: 13px;
+-		width: 13px;
+-		height: 13px;
+-	}
++	opacity: 0.7;
+ }
+ 
+-/* Diff stats (+insertions -deletions) shown for sessions with pending changes. */
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-diff {
+-	display: flex;
+-	align-items: center;
+-	gap: 2px;
+-	flex-shrink: 0;
+-	font-variant-numeric: tabular-nums;
+-	white-space: nowrap;
++.command-center > .monaco-toolbar > .monaco-action-bar > .actions-container > .action-item:not(.disabled) > .action-label {
++	color: var(--vscode-icon-foreground);
+ }
+ 
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-diff-added {
+-	color: var(--vscode-chat-linesAddedForeground);
+-}
++/* Separator between the session title and the workspace name. */
++.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-separator {
++	flex-shrink: 0;
+ 
+-.command-center .agent-sessions-titlebar-container .agent-sessions-titlebar-diff-removed {
+-	color: var(--vscode-chat-linesRemovedForeground);
++	&::before {
++		content: '\00B7';
++	}
+ }
+ 
+ /* Sidebar toggle unread badge */
+diff --git a/src/vs/sessions/contrib/sessions/browser/sessionsActions.ts b/src/vs/sessions/contrib/sessions/browser/sessionsActions.ts
+index 9408fcff962..073123f52c9 100644
+--- a/src/vs/sessions/contrib/sessions/browser/sessionsActions.ts
++++ b/src/vs/sessions/contrib/sessions/browser/sessionsActions.ts
+@@ -136,7 +136,7 @@ registerAction2(class GoBackAction extends Action2 {
+ 				when: ContextKeyExpr.and(IsSessionsWindowContext, EditorContextKeys.editorTextFocus.toNegated()),
+ 			},
+ 			menu: [{
+-				id: Menus.TitleBarLeftLayout,
++				id: Menus.TitleBarCenterLeft,
+ 				group: 'navigation',
+ 				order: 1,
+ 				when: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated()),
+@@ -176,7 +176,7 @@ registerAction2(class GoForwardAction extends Action2 {
+ 				when: ContextKeyExpr.and(IsSessionsWindowContext, EditorContextKeys.editorTextFocus.toNegated()),
+ 			},
+ 			menu: [{
+-				id: Menus.TitleBarLeftLayout,
++				id: Menus.TitleBarCenterLeft,
+ 				group: 'navigation',
+ 				order: 2,
+ 				when: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated()),
+diff --git a/src/vs/sessions/contrib/sessions/browser/sessionsTitleBarWidget.ts b/src/vs/sessions/contrib/sessions/browser/sessionsTitleBarWidget.ts
+index 3864470cc8e..0a5241cc765 100644
+--- a/src/vs/sessions/contrib/sessions/browser/sessionsTitleBarWidget.ts
++++ b/src/vs/sessions/contrib/sessions/browser/sessionsTitleBarWidget.ts
+@@ -31,9 +31,8 @@ import { ISessionsListModelService } from './views/sessionsListModelService.js';
+ import { SHOW_SESSIONS_PICKER_COMMAND_ID } from './sessionsActions.js';
+ import { IsSessionArchivedContext, IsSessionPinnedContext, IsSessionReadContext, SessionItemContextMenuId, SessionItemHasBranchNameContext } from './views/sessionsList.js';
+ import { ISessionsManagementService } from '../../../services/sessions/common/sessionsManagement.js';
+-import { renderLabelWithIcons } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
+ import { IMarkdownString, MarkdownString } from '../../../../base/common/htmlContent.js';
+-import { buildSessionHoverContent, getSessionDiffStats } from './sessionHoverContent.js';
++import { buildSessionHoverContent } from './sessionHoverContent.js';
+ 
+ const titleBarContextKeys = new Set([IsNewChatSessionContext.key]);
+ 
+@@ -75,13 +74,12 @@ export class SessionsTitleBarWidget extends BaseActionViewItem {
+ 	) {
+ 		super(undefined, action, options);
+ 
+-		// Re-render when the active session or its data changes
++		// Re-render when the active session's title or workspace changes
+ 		this._register(autorun(reader => {
+ 			const sessionData = this.sessionsManagementService.activeSession.read(reader);
+ 			if (sessionData) {
+-				sessionData.status.read(reader);
++				sessionData.title.read(reader);
+ 				sessionData.workspace.read(reader);
+-				sessionData.changes.read(reader);
+ 			}
+ 			this._lastRenderState = undefined;
+ 			this._render();
+@@ -150,12 +148,11 @@ export class SessionsTitleBarWidget extends BaseActionViewItem {
+ 			}
+ 
+ 			const icon = this._getActiveSessionIcon();
+-			const repoLabel = this._getRepositoryLabel();
+-			const repoBranchLabel = this._getRepositoryBranchLabel();
+-			const diffStats = this._getDiffStats();
++			const sessionTitle = this._getSessionTitle();
++			const workspaceLabel = this._getRepositoryLabel();
+ 
+ 			// Build a render-state key from all displayed data
+-			const renderState = `${icon?.id ?? ''}|${repoLabel ?? ''}|${repoBranchLabel ?? ''}|${diffStats ? `${diffStats.insertions}/${diffStats.deletions}` : ''}`;
++			const renderState = `${icon?.id ?? ''}|${sessionTitle ?? ''}|${workspaceLabel ?? ''}`;
+ 
+ 			// Skip re-render if state hasn't changed
+ 			if (this._lastRenderState === renderState) {
+@@ -173,10 +170,10 @@ export class SessionsTitleBarWidget extends BaseActionViewItem {
+ 			this._container.setAttribute('aria-label', localize('agentSessionsShowSessions', "Show Sessions"));
+ 			this._container.tabIndex = 0;
+ 
+-			// Session pill: icon + folder together
++			// Session pill: icon + title + workspace together
+ 			const sessionPill = $('div.agent-sessions-titlebar-pill');
+ 
+-			// Center group: icon + folder
++			// Center group: icon + title + workspace name
+ 			const centerGroup = $('div.agent-sessions-titlebar-center');
+ 
+ 			// Kind icon at the beginning
+@@ -185,38 +182,21 @@ export class SessionsTitleBarWidget extends BaseActionViewItem {
+ 				centerGroup.appendChild(iconEl);
+ 			}
+ 
+-			// Folder shown next to the icon
+-			if (repoLabel) {
+-				const detailsEl = $('div.agent-sessions-titlebar-details');
+-
+-				const repoEl = $('div.agent-sessions-titlebar-repo');
+-				repoEl.textContent = repoLabel;
+-				detailsEl.appendChild(repoEl);
+-
+-				if (repoBranchLabel) {
+-					const separatorEl = $('div.agent-sessions-titlebar-separator');
+-					detailsEl.appendChild(separatorEl);
+-
+-					const branchEl = $('div.agent-sessions-titlebar-branch');
+-					branchEl.append(...renderLabelWithIcons(`$(git-branch) ${repoBranchLabel}`));
+-					detailsEl.appendChild(branchEl);
+-				}
++			// Session title shown next to the icon
++			if (sessionTitle) {
++				const titleEl = $('div.agent-sessions-titlebar-title');
++				titleEl.textContent = sessionTitle;
++				centerGroup.appendChild(titleEl);
++			}
+ 
+-				if (diffStats) {
+-					const separatorEl = $('div.agent-sessions-titlebar-separator');
+-					detailsEl.appendChild(separatorEl);
+-
+-					const diffEl = $('div.agent-sessions-titlebar-diff');
+-					const addedEl = $('span.agent-sessions-titlebar-diff-added');
+-					addedEl.textContent = `+${diffStats.insertions}`;
+-					diffEl.appendChild(addedEl);
+-					const removedEl = $('span.agent-sessions-titlebar-diff-removed');
+-					removedEl.textContent = `-${diffStats.deletions}`;
+-					diffEl.appendChild(removedEl);
+-					detailsEl.appendChild(diffEl);
+-				}
++			// Workspace name shown after the session title
++			if (workspaceLabel) {
++				const separatorEl = $('div.agent-sessions-titlebar-separator');
++				centerGroup.appendChild(separatorEl);
+ 
+-				centerGroup.appendChild(detailsEl);
++				const workspaceEl = $('div.agent-sessions-titlebar-workspace');
++				workspaceEl.textContent = workspaceLabel;
++				centerGroup.appendChild(workspaceEl);
+ 			}
+ 
+ 			sessionPill.appendChild(centerGroup);
+@@ -282,6 +262,14 @@ export class SessionsTitleBarWidget extends BaseActionViewItem {
+ 		return buildSessionHoverContent(sessionData, this.sessionsProvidersService);
+ 	}
+ 
++	/**
++	 * Get the display title for the active session.
++	 */
++	private _getSessionTitle(): string | undefined {
++		const sessionData = this.sessionsManagementService.activeSession.get();
++		return sessionData?.title.get()?.trim() || undefined;
++	}
++
+ 	/**
+ 	 * Get the repository label for the active session.
+ 	 */
+@@ -296,23 +284,6 @@ export class SessionsTitleBarWidget extends BaseActionViewItem {
+ 		return undefined;
+ 	}
+ 
+-	/**
+-	 * Get the branch label for the active session.
+-	 */
+-	private _getRepositoryBranchLabel(): string | undefined {
+-		const sessionData = this.sessionsManagementService.activeSession.get();
+-		return sessionData?.workspace.get()?.folders[0]?.gitRepository?.branchName?.trim() || undefined;
+-	}
+-
+-	/**
+-	 * Get the aggregated insertions/deletions for the active session, or
+-	 * undefined when there are no changes.
+-	 */
+-	private _getDiffStats(): { insertions: number; deletions: number } | undefined {
+-		const sessionData = this.sessionsManagementService.activeSession.get();
+-		return sessionData ? getSessionDiffStats(sessionData) : undefined;
+-	}
+-
+ 	private _showContextMenu(e: MouseEvent): void {
+ 		const sessionData = this.sessionsManagementService.activeSession.get();
+ 		if (!sessionData) {
+diff --git a/src/vs/sessions/electron-browser/actions/vscodeActions.ts b/src/vs/sessions/electron-browser/actions/vscodeActions.ts
+index 99bf983ad51..7e579762a24 100644
+--- a/src/vs/sessions/electron-browser/actions/vscodeActions.ts
++++ b/src/vs/sessions/electron-browser/actions/vscodeActions.ts
+@@ -41,7 +41,7 @@ export class OpenSessionInVSCodeAction extends Action2 {
+ 			icon: Codicon.vscodeInsiders,
+ 			precondition: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated()),
+ 			menu: [{
+-				id: Menus.TitleBarSessionMenu,
++				id: Menus.TitleBarCenterRight,
+ 				group: 'navigation',
+ 				order: 7,
+ 				when: ContextKeyExpr.and(IsAuxiliaryWindowContext.toNegated(), SessionsWelcomeVisibleContext.toNegated(), IsPhoneLayoutContext.negate()),
+@@ -130,7 +130,7 @@ export class OpenInVSCodeWidgetContribution extends Disposable implements IWorkb
+ 		@IInstantiationService instantiationService: IInstantiationService,
+ 	) {
+ 		super();
+-		this._register(actionViewItemService.register(Menus.TitleBarSessionMenu, OpenSessionInVSCodeAction.ID, (action, options) => {
++		this._register(actionViewItemService.register(Menus.TitleBarCenterRight, OpenSessionInVSCodeAction.ID, (action, options) => {
+ 			return instantiationService.createInstance(OpenInVSCodeTitleBarWidget, action, options);
+ 		}, undefined));
+ 	}
+diff --git a/src/vs/sessions/services/sessions/browser/sessionsManagementService.ts b/src/vs/sessions/services/sessions/browser/sessionsManagementService.ts
+index f5b925b2394..e14afb3316d 100644
+--- a/src/vs/sessions/services/sessions/browser/sessionsManagementService.ts
++++ b/src/vs/sessions/services/sessions/browser/sessionsManagementService.ts
+@@ -5,6 +5,7 @@
+ 
+ import { Emitter, Event } from '../../../../base/common/event.js';
+ import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
++import { disposableTimeout } from '../../../../base/common/async.js';
+ import { Disposable, DisposableMap, DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+ import { ResourceMap } from '../../../../base/common/map.js';
+ import { IObservable, autorun } from '../../../../base/common/observable.js';
+@@ -23,10 +24,17 @@ import { IChat, ISession, ISessionWorkspace, SessionStatus, ISessionType } from
+ import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
+ import { SessionsNavigation } from './sessionNavigation.js';
+ import { VisibleSessions } from './visibleSessions.js';
+-import { ISessionsPartService } from '../../../browser/parts/sessionsPartService.js';
+-import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ 
+ const ACTIVE_SESSION_STATES_KEY = 'agentSessions.activeSessionStates';
++const NEW_SESSION_SLOT_ACTIVE_KEY = 'agentSessions.newSessionSlotActive';
++
++/**
++ * Upper bound on how long restore waits for a persisted session to resurface
++ * via its provider. Generous (providers may load after auth settles) but finite
++ * so a session that is gone for good cannot keep restore — and its provider
++ * listeners — alive indefinitely.
++ */
++const RESTORE_SESSION_WAIT_TIMEOUT = 30_000;
+ 
+ /**
+  * Persisted state for a session.
+@@ -40,6 +48,13 @@ interface ISessionState {
+ 	activeChatResource?: string;
+ 	/** Whether this session was the active session at the time of save. */
+ 	isActive?: boolean;
++	/**
++	 * Position (left-to-right) of the session in the grid at save time, when
++	 * the session was visible. `undefined` when the session was not visible.
++	 */
++	visibleOrder?: number;
++	/** Whether the session was pinned (sticky) in the grid at save time. */
++	isSticky?: boolean;
+ }
+ 
+ export class SessionsManagementService extends Disposable implements ISessionsManagementService {
+@@ -90,6 +105,14 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 	private readonly _supportsMultiChat: IContextKey<boolean>;
+ 	/** Cancelled on every navigation action so in-flight async opens bail out. */
+ 	private readonly _openSessionCts = this._register(new MutableDisposable<CancellationTokenSource>());
++	/**
++	 * Cancellation for the in-flight {@link restoreVisibleSessions}. Kept
++	 * separate from {@link _openSessionCts} so that additive new-session
++	 * operations (the new-chat composer eagerly creating a draft on startup)
++	 * do not abort restoring the previously visible grid. Only an explicit
++	 * navigation to a specific session cancels a restore.
++	 */
++	private readonly _restoreCts = this._register(new MutableDisposable<CancellationTokenSource>());
+ 	private readonly _onDidOpenNewSessionView = this._register(new Emitter<void>());
+ 	private readonly _providerListeners = this._register(new DisposableMap<string, IDisposable>());
+ 	private readonly _sessionStates: ResourceMap<ISessionState>;
+@@ -111,7 +134,6 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 		@ISessionsProvidersService private readonly sessionsProvidersService: ISessionsProvidersService,
+ 		@IUriIdentityService private readonly uriIdentityService: IUriIdentityService,
+ 		@IAgentSessionsService private readonly agentSessionsService: IAgentSessionsService,
+-		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 		@IChatService private readonly chatService: IChatService,
+ 	) {
+ 		super();
+@@ -240,20 +262,18 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 			}));
+ 		}
+ 
+-		// Track active chat changes to persist per-session state
++		// Track active chat changes to persist per-session state. The visible /
++		// active / sticky flags are snapshotted from the live grid at save time
++		// (see `_syncVisibilitySnapshot`); here we only remember the last active
++		// chat so reopening the session restores its selected chat.
+ 		disposables.add(autorun(reader => {
+ 			const chat = activeSession.activeChat.read(reader);
+ 			if (chat && chat.status.read(undefined) !== SessionStatus.Untitled) {
+-				// Mark all sessions as inactive, then set this one as active
+-				for (const [, state] of this._sessionStates) {
+-					state.isActive = false;
+-				}
+ 				const existing = this._sessionStates.get(activeSession.resource);
+ 				this._sessionStates.set(activeSession.resource, {
+ 					...existing,
+ 					sessionResource: activeSession.resource.toString(),
+ 					activeChatResource: chat.resource.toString(),
+-					isActive: true,
+ 				});
+ 			}
+ 		}));
+@@ -417,8 +437,22 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 		return cts.token;
+ 	}
+ 
++	/**
++	 * Cancel an in-flight {@link restoreVisibleSessions}. Called when the user
++	 * explicitly navigates to a specific session, so restore stops fighting
++	 * the user's choice. Additive new-session operations do NOT call this.
++	 */
++	private _cancelRestore(): void {
++		// `cancel()` (not just `clear()`/dispose) so the in-flight restore's
++		// token actually fires cancellation and bails out; `MutableDisposable`
++		// disposes the source without cancelling it.
++		this._restoreCts.value?.cancel();
++		this._restoreCts.clear();
++	}
++
+ 	async openChat(session: ISession, chatUri: URI): Promise<void> {
+ 		const t0 = Date.now();
++		this._cancelRestore();
+ 		const token = this._startOpenSession();
+ 		this.logService.trace(`[SessionsManagement] openChat start uri=${chatUri.toString()} provider=${session.providerId}`);
+ 		this.setActiveSession(session);
+@@ -449,6 +483,7 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 	}
+ 
+ 	async openSession(sessionResource: URI, options?: { preserveFocus?: boolean }): Promise<void> {
++		this._cancelRestore();
+ 		const token = this._startOpenSession();
+ 		await this._doOpenSession(sessionResource, token, options);
+ 	}
+@@ -753,14 +788,10 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 		// Otherwise clear active session (first time / after send).
+ 		this.setActiveSession(this._pendingNewSession ?? undefined);
+ 		this._onDidOpenNewSessionView.fire();
+-
+-		// Clear isActive so the new-session view is restored on reload
+-		for (const [, state] of this._sessionStates) {
+-			state.isActive = false;
+-		}
+ 	}
+ 
+ 	async openNewChatInSession(session: ISession): Promise<void> {
++		this._cancelRestore();
+ 		this._startOpenSession();
+ 		const provider = this._getProvider(session);
+ 		if (!provider) {
+@@ -922,11 +953,70 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 	}
+ 
+ 	private _saveSessionStates(): void {
++		const newSessionSlotActive = this._syncVisibilitySnapshot();
++
+ 		const entries: ISessionState[] = [];
+ 		for (const [, state] of this._sessionStates) {
+ 			entries.push(state);
+ 		}
+ 		this.storageService.store(ACTIVE_SESSION_STATES_KEY, JSON.stringify(entries), StorageScope.WORKSPACE, StorageTarget.MACHINE);
++
++		if (newSessionSlotActive) {
++			this.storageService.store(NEW_SESSION_SLOT_ACTIVE_KEY, true, StorageScope.WORKSPACE, StorageTarget.MACHINE);
++		} else {
++			this.storageService.remove(NEW_SESSION_SLOT_ACTIVE_KEY, StorageScope.WORKSPACE);
++		}
++	}
++
++	/**
++	 * Snapshot the live visibility model (order, sticky and active state) into
++	 * the persisted session states so the grid can be restored on reload.
++	 * Returns whether the empty (new-session) slot was the active slot.
++	 */
++	private _syncVisibilitySnapshot(): boolean {
++		// Reset the grid-derived flags; they are recomputed from the live grid.
++		for (const [, state] of this._sessionStates) {
++			state.isActive = false;
++			state.isSticky = false;
++			state.visibleOrder = undefined;
++		}
++
++		const activeId = this._visibility.activeSession.get()?.sessionId;
++		const visible = this._visibility.visibleSessions.get();
++		let newSessionSlotActive = false;
++		visible.forEach((session, index) => {
++			if (!session) {
++				// The empty (new-session) slot has no persisted session state.
++				if (activeId === undefined) {
++					newSessionSlotActive = true;
++				}
++				return;
++			}
++			const existing = this._sessionStates.get(session.resource);
++			this._sessionStates.set(session.resource, {
++				...existing,
++				sessionResource: session.resource.toString(),
++				activeChatResource: session.activeChat.get()?.resource.toString() ?? existing?.activeChatResource,
++				visibleOrder: index,
++				isSticky: session.sticky.get(),
++				isActive: session.sessionId === activeId,
++			});
++		});
++		return newSessionSlotActive;
++	}
++
++	/**
++	 * The persisted visible sessions, ordered left-to-right by their stored
++	 * grid position.
++	 */
++	private _getVisibleSessionStates(): ISessionState[] {
++		const states: ISessionState[] = [];
++		for (const [, state] of this._sessionStates) {
++			if (state.visibleOrder !== undefined) {
++				states.push(state);
++			}
++		}
++		return states.sort((a, b) => (a.visibleOrder! - b.visibleOrder!));
+ 	}
+ 
+ 	private _getLastActiveSessionState(): ISessionState | undefined {
+@@ -938,107 +1028,217 @@ export class SessionsManagementService extends Disposable implements ISessionsMa
+ 		return undefined;
+ 	}
+ 
+-	async restoreLastActiveSession(): Promise<void> {
+-		const lastActive = this._getLastActiveSessionState();
+-		if (!lastActive) {
+-			return;
++	/**
++	 * Wait for the session with the given resource to become available via its
++	 * provider, resolving with the session or `undefined` if the token is
++	 * cancelled before it appears. When `timeout` is given, resolves with
++	 * `undefined` after that many milliseconds so a persisted session that never
++	 * resurfaces (e.g. deleted while the window was closed) cannot keep restore
++	 * pending — and its provider listeners alive — indefinitely.
++	 */
++	private _waitForSession(sessionResource: URI, token: CancellationToken, timeout?: number): Promise<ISession | undefined> {
++		const existing = this.getSession(sessionResource);
++		if (existing) {
++			return Promise.resolve(existing);
+ 		}
++		return new Promise<ISession | undefined>(resolve => {
++			const disposables = new DisposableStore();
++			let resolved = false;
++			const finish = (session: ISession | undefined) => {
++				if (resolved) {
++					return;
++				}
++				resolved = true;
++				disposables.dispose();
++				resolve(session);
++			};
+ 
+-		// Synchronously switch away from the new-session view before any await so
+-		// that NewChatViewPane never renders and cannot call createNewSession()
+-		// which would cancel our restore token.
+-		// this.isNewChatSessionContext.set(false);
+-		// this._isNewChatInSessionContext.set(false);
+-		// THIS IS A WEIRD COMMENT ABOVE. CAN WE JUST REMOVE
+-
+-		const sessionResource = URI.parse(lastActive.sessionResource);
+-		const token = this._startOpenSession();
++			disposables.add(token.onCancellationRequested(() => finish(undefined)));
+ 
+-		const doRestore = async () => {
+-			// Session may already be available if the provider registered early
+-			const existing = this.getSession(sessionResource);
+-			if (existing) {
+-				try {
+-					await this._doOpenSession(sessionResource, token);
+-				} catch {
+-					if (!token.isCancellationRequested) {
+-						this.openNewSessionView();
+-					}
++			const tryFind = () => {
++				if (token.isCancellationRequested) {
++					finish(undefined);
++					return;
+ 				}
+-				return;
++				const session = this.getSession(sessionResource);
++				if (session) {
++					finish(session);
++				}
++			};
++
++			// Providers (e.g. the agent host) load their session cache
++			// asynchronously, so the session may appear via either a provider
++			// change or a session list change.
++			disposables.add(this.sessionsProvidersService.onDidChangeProviders(() => tryFind()));
++			disposables.add(this.onDidChangeSessions(() => tryFind()));
++
++			// Give up after the timeout so the listeners above are not retained
++			// forever when the session is gone for good.
++			if (timeout !== undefined) {
++				disposables.add(disposableTimeout(() => finish(undefined), timeout));
+ 			}
+ 
+-			// Wait for the session to become available via provider registration.
+-			// Cancel if the user navigates while we are waiting.
+-			await new Promise<void>(resolve => {
+-				const disposables = new DisposableStore();
++			// In case the session became available between the initial check and
++			// the listener registration.
++			tryFind();
++		});
++	}
+ 
+-				const cancel = () => {
+-					disposables.dispose();
+-					resolve();
+-				};
++	async restoreVisibleSessions(): Promise<void> {
++		// Ordered list of slots to restore: real sessions plus, optionally, the
++		// empty (new-session) slot when it was active.
++		interface IRestoreTarget {
++			readonly resource: URI | undefined;
++			readonly isSticky: boolean;
++			readonly isActive: boolean;
++			readonly order: number;
++		}
+ 
+-				disposables.add(token.onCancellationRequested(cancel));
++		const targets: IRestoreTarget[] = this._getVisibleSessionStates().map(state => ({
++			resource: URI.parse(state.sessionResource),
++			isSticky: !!state.isSticky,
++			isActive: !!state.isActive,
++			order: state.visibleOrder!,
++		}));
+ 
+-				const tryRestore = () => {
+-					if (token.isCancellationRequested) {
+-						cancel();
+-						return;
+-					}
++		const newSessionSlotActive = this.storageService.getBoolean(NEW_SESSION_SLOT_ACTIVE_KEY, StorageScope.WORKSPACE, false);
++		if (newSessionSlotActive) {
++			// The empty slot's exact position is not persisted; restore it at the
++			// far right so it does not displace a restored session.
++			const order = (targets.reduce((max, t) => Math.max(max, t.order), -1)) + 1;
++			targets.push({ resource: undefined, isSticky: false, isActive: true, order });
++		}
+ 
+-					const session = this.getSession(sessionResource);
+-					if (session) {
+-						disposables.dispose();
+-						this._doOpenSession(sessionResource, token).then(resolve, () => {
+-							if (!token.isCancellationRequested) {
+-								this.openNewSessionView();
+-							}
+-							resolve();
+-						});
+-					}
+-				};
+-
+-				disposables.add(this.sessionsProvidersService.onDidChangeProviders(() => tryRestore()));
+-				// Also retry when a provider's session list changes. Providers
+-				// like the agent host load their session cache asynchronously
+-				// (after authentication settles), so the target session may
+-				// appear without `onDidChangeProviders` ever firing again.
+-				disposables.add(this.onDidChangeSessions(() => tryRestore()));
+-
+-				// Call immediately in case the session became available between the
+-				// initial getSession check above and the listener registration here.
+-				tryRestore();
+-			});
++		// Backwards compatibility: fall back to the legacy single last-active
++		// session when no visibility snapshot was persisted.
++		if (targets.length === 0) {
++			const lastActive = this._getLastActiveSessionState();
++			if (lastActive) {
++				targets.push({ resource: URI.parse(lastActive.sessionResource), isSticky: false, isActive: true, order: 0 });
++			}
++		}
++
++		if (targets.length === 0) {
++			return;
++		}
++
++		targets.sort((a, b) => a.order - b.order);
++
++		let activeIdx = targets.findIndex(t => t.isActive);
++		if (activeIdx < 0) {
++			activeIdx = 0;
++		}
++
++		// Use a dedicated cancellation token (not the shared open-session one)
++		// so that a new-session draft created during restore (e.g. by the
++		// new-chat composer on startup) does not abort restoring the grid. The
++		// token is cancelled only when the user explicitly opens a session.
++		const cts = new CancellationTokenSource();
++		this._restoreCts.value = cts;
++		const token = cts.token;
++
++		// Sessions resolved so far, indexed by their position in `targets`.
++		// `null` marks the empty (new-session) slot, which has no session.
++		const resolved: (ISession | null | undefined)[] = new Array(targets.length).fill(undefined);
++
++		/**
++		 * Insert a resolved session into the grid next to the nearest
++		 * already-placed neighbour, preserving the persisted order regardless of
++		 * the order in which sessions become available. When a neighbour exists
++		 * the active session is left unchanged; only in the edge case where no
++		 * neighbour has been placed yet (e.g. the active target never resurfaced,
++		 * so the grid laid out empty) does the first session to arrive become
++		 * active as a sensible fallback.
++		 */
++		const place = (idx: number, session: ISession): void => {
++			let anchor: { id: string | undefined; side: 'left' | 'right' } | undefined;
++			for (let j = idx - 1; j >= 0 && !anchor; j--) {
++				const neighbour = resolved[j];
++				if (neighbour !== undefined) {
++					anchor = { id: neighbour?.sessionId, side: 'right' };
++				}
++			}
++			for (let j = idx + 1; j < targets.length && !anchor; j++) {
++				const neighbour = resolved[j];
++				if (neighbour !== undefined) {
++					anchor = { id: neighbour?.sessionId, side: 'left' };
++				}
++			}
++
++			resolved[idx] = session;
++			if (anchor) {
++				this._visibility.insertAt(session, anchor.id, anchor.side, false);
++			} else {
++				this.setActiveSession(session);
++			}
++			if (targets[idx].isSticky) {
++				this._visibility.toggleStickiness(session);
++			}
+ 		};
+ 
+-		const restorePromise = doRestore();
+-		let onDidOpenNewSessionViewListener: IDisposable | undefined;
+-		try {
+-			if (this._visibility.activeSession.get() !== undefined) {
+-				// Race against new-session navigation so progress stops immediately
+-				// when the user opens the new session view, but not when they open
+-				// another existing session (which should show its own progress).
+-				// Create the listener explicitly so it can be disposed if restore
+-				// completes before the event ever fires.
+-				const openNewSessionViewPromise = new Promise<void>(resolve => {
+-					onDidOpenNewSessionViewListener = this._onDidOpenNewSessionView.event(() => {
+-						onDidOpenNewSessionViewListener?.dispose();
+-						onDidOpenNewSessionViewListener = undefined;
+-						resolve();
+-					});
+-				});
+-				const progressPromise = Promise.race([
+-					restorePromise,
+-					openNewSessionViewPromise
+-				]);
+-				this.instantiationService.invokeFunction(accessor => {
+-					accessor.get(ISessionsPartService).getProgressIndicator().showWhile(progressPromise, 200);
+-				});
++		// Resolve the active session first so it can act as the anchor for the
++		// initial layout. The empty slot resolves immediately (the grid already
++		// shows the new-session view). Load progress is surfaced per-leaf by the
++		// chat view itself once the grid is laid out (mirroring how each editor
++		// group owns its progress bar), so no part-wide progress is driven here.
++		const activeTarget = targets[activeIdx];
++		const activeSessionPromise: Promise<ISession | undefined> = activeTarget.resource
++			? this._waitForSession(activeTarget.resource, token, RESTORE_SESSION_WAIT_TIMEOUT).then(session => session ?? undefined)
++			: Promise.resolve<ISession | undefined>(undefined);
++
++		const activeSession = await activeSessionPromise;
++
++		if (token.isCancellationRequested) {
++			return;
++		}
++
++		// Lay out all currently-available sessions atomically in the persisted
++		// order so the grid appears in one shot rather than building up slot by
++		// slot (which caused the active session to be shown alone and then
++		// reflow as the others were inserted). Sessions whose provider has not
++		// yet surfaced them are filled in incrementally below.
++		const slots: { session: ISession | undefined; sticky: boolean }[] = [];
++		let activeSlotIndex = -1;
++		for (let idx = 0; idx < targets.length; idx++) {
++			const target = targets[idx];
++			let session: ISession | null | undefined;
++			if (!target.resource) {
++				session = null; // empty new-session slot
++			} else if (idx === activeIdx) {
++				session = activeSession;
++			} else {
++				session = this.getSession(target.resource);
+ 			}
+-			await restorePromise;
+-		} finally {
+-			onDidOpenNewSessionViewListener?.dispose();
++			if (session === undefined) {
++				continue; // not yet available — placed incrementally below
++			}
++			resolved[idx] = session;
++			if (idx === activeIdx) {
++				activeSlotIndex = slots.length;
++			}
++			slots.push({ session: session ?? undefined, sticky: target.isSticky });
++		}
++		this._visibility.restoreGrid(slots, activeSlotIndex);
++
++		if (token.isCancellationRequested) {
++			return;
+ 		}
++
++		// Focus is moved into the restored active session by the sessions part,
++		// which observes the active-session change (see SessionsPartService).
++
++		// Place any sessions that became available later in their correct
++		// positions around the already-established layout.
++		await Promise.all(targets.map(async (target, idx) => {
++			if (idx === activeIdx || !target.resource || token.isCancellationRequested || resolved[idx] !== undefined) {
++				return;
++			}
++			const session = await this._waitForSession(target.resource, token, RESTORE_SESSION_WAIT_TIMEOUT);
++			if (!session || token.isCancellationRequested || resolved[idx] !== undefined) {
++				return;
++			}
++			place(idx, session);
++		}));
+ 	}
+ 
+ 	// -- Session Navigation --
+diff --git a/src/vs/sessions/services/sessions/browser/visibleSessions.ts b/src/vs/sessions/services/sessions/browser/visibleSessions.ts
+index 362fbd01c46..23707889a2a 100644
+--- a/src/vs/sessions/services/sessions/browser/visibleSessions.ts
++++ b/src/vs/sessions/services/sessions/browser/visibleSessions.ts
+@@ -248,9 +248,10 @@ export class VisibleSessions extends Disposable {
+ 	 * the active session. When `false`, the active session is left
+ 	 * unchanged.
+ 	 *
+-	 * No-op if `targetSessionId` is not currently visible.
++	 * `targetSessionId` may be `undefined` to position relative to the empty
++	 * (new-session) slot. No-op if the target slot is not currently visible.
+ 	 */
+-	insertAt(session: ISession | undefined, targetSessionId: string, side: 'left' | 'right', activate: boolean = true): void {
++	insertAt(session: ISession | undefined, targetSessionId: string | undefined, side: 'left' | 'right', activate: boolean = true): void {
+ 		const id: string | undefined = session?.sessionId;
+ 		const targetIdx = this._visibleList.indexOf(targetSessionId);
+ 		if (targetIdx < 0) {
+@@ -297,6 +298,67 @@ export class VisibleSessions extends Disposable {
+ 		});
+ 	}
+ 
++	/**
++	 * Atomically (re)build the entire grid from a persisted snapshot.
++	 *
++	 * Slots are given left-to-right; a `session` of `undefined` denotes the
++	 * empty new-session slot. The whole model — slot order, stickiness and the
++	 * active slot — is published in a single transaction so restoring multiple
++	 * sessions does not produce intermediate layouts (which would otherwise
++	 * cause the grid to visibly flicker as sessions are restored one by one).
++	 *
++	 * Any wrappers for sessions no longer present in the snapshot are disposed.
++	 *
++	 * @param slots Ordered grid slots to restore.
++	 * @param activeIndex Index into `slots` of the slot that should be active,
++	 * or `-1` for none.
++	 */
++	restoreGrid(slots: ReadonlyArray<{ readonly session: ISession | undefined; readonly sticky: boolean }>, activeIndex: number): void {
++		this._visibleList = [];
++		this._stickyIds.clear();
++
++		let activeWrapper: VisibleSession | undefined;
++		let lastNonStickySlot: string | undefined | typeof NO_RECENT = NO_RECENT;
++		for (let i = 0; i < slots.length; i++) {
++			const { session, sticky } = slots[i];
++			const id = session?.sessionId;
++			this._visibleList.push(id);
++			if (session) {
++				const wrapper = this._getOrCreateVisibleSession(session);
++				if (sticky) {
++					this._stickyIds.add(session.sessionId);
++				}
++				if (i === activeIndex) {
++					activeWrapper = wrapper;
++				}
++			}
++			if (!this._isStickySlot(id)) {
++				lastNonStickySlot = id;
++			}
++		}
++
++		// Dispose wrappers for sessions that are no longer part of the grid so
++		// the model does not leak entries from a previous (e.g. transient
++		// new-session) state.
++		for (const existingId of [...this._wrappers.keys()]) {
++			if (!this._visibleList.includes(existingId)) {
++				this._wrappers.deleteAndDispose(existingId);
++			}
++		}
++
++		// Mirror the slot-replacement bookkeeping used elsewhere: prefer the
++		// active slot when it is non-sticky, otherwise the last non-sticky slot.
++		const activeId = activeWrapper?.sessionId;
++		this._mostRecentNonStickySlot = (activeId !== undefined && !this._isStickySlot(activeId))
++			? activeId
++			: lastNonStickySlot;
++
++		transaction(tsx => {
++			this._activeSession.set(activeWrapper, tsx);
++			this._refresh(tsx);
++		});
++	}
++
+ 	/**
+ 	 * Toggle a session's stickiness in the grid. The session keeps its grid
+ 	 * slot when toggled.
+diff --git a/src/vs/sessions/services/sessions/common/sessionsManagement.ts b/src/vs/sessions/services/sessions/common/sessionsManagement.ts
+index 3a19578b8e2..1a23fea9234 100644
+--- a/src/vs/sessions/services/sessions/common/sessionsManagement.ts
++++ b/src/vs/sessions/services/sessions/common/sessionsManagement.ts
+@@ -249,11 +249,12 @@ export interface ISessionsManagementService {
+ 	openChat(session: ISession, chatUri: URI): Promise<void>;
+ 
+ 	/**
+-	 * Restore the last active session from persisted state.
+-	 * Waits until the session provider is available and then opens the session.
+-	 * Falls back to the new-session view if the session is not found.
++	 * Restore the sessions that were visible in the grid from persisted state.
++	 * Restores their order, sticky (pinned) state and the active session,
++	 * waiting until each session's provider makes it available. Falls back to
++	 * the new-session view when nothing can be restored.
+ 	 */
+-	restoreLastActiveSession(): Promise<void>;
++	restoreVisibleSessions(): Promise<void>;
+ 
+ 	/**
+ 	 * Switch to the new-session view.

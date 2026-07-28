@@ -1,0 +1,38 @@
+{
+  "schema_version": "compact-swebench-harborized-v1",
+  "execution": {
+    "commands": [
+      "node build/next/index.ts transpile 1>&2 && MOCHA_REPORTER=json node test/unit/node/index.js --run src/vs/platform/agentHost/test/common/changesetUri.test.ts --run src/vs/platform/agentHost/test/node/agentHostChangesetService.test.ts --run src/vs/platform/agentHost/test/node/sessionDatabase.test.ts"
+    ],
+    "selected_test_files_to_run": [
+      "src/vs/platform/agentHost/test/common/changesetUri.test.ts",
+      "src/vs/platform/agentHost/test/node/agentHostChangesetService.test.ts",
+      "src/vs/platform/agentHost/test/node/sessionDatabase.test.ts"
+    ],
+    "env": {},
+    "timeout_sec": 1800
+  },
+  "grading": {
+    "fail_to_pass": [
+      "changesetUri compare URI accepts BASELINE_TURN_ID on the original side",
+      "AgentHostChangesetService computeCompareTurnsChangeset uses the baseline ref as the from-endpoint when original is BASELINE_TURN_ID",
+      "AgentHostChangesetService computeCompareTurnsChangeset transitions to Error when original is BASELINE_TURN_ID but no baseline was captured",
+      "SessionDatabase turn checkpoint refs getTurnCheckpointRef falls back to `event_id` when the key is the SDK event id",
+      "SessionDatabase turn checkpoint refs getPreviousCheckpointRef falls back to `event_id` when the key is the SDK event id"
+    ],
+    "pass_to_pass": [],
+    "required_pass": [],
+    "allow_extra_failures": true,
+    "parser": {
+      "framework": "mocha",
+      "result_source": "stdout_stderr"
+    }
+  },
+  "artifacts": {
+    "stdout_log": "/logs/verifier/test-stdout.txt",
+    "stderr_log": "/logs/verifier/test-stderr.txt",
+    "parsed_results": "/logs/verifier/output.json",
+    "report": "/logs/verifier/report.json",
+    "reward": "/logs/verifier/reward.txt"
+  }
+}

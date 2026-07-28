@@ -1,0 +1,158 @@
+diff --git a/src/vs/platform/agentHost/test/common/changesetUri.test.ts b/src/vs/platform/agentHost/test/common/changesetUri.test.ts
+index 2a658d00bab..baf3eea2cc4 100644
+--- a/src/vs/platform/agentHost/test/common/changesetUri.test.ts
++++ b/src/vs/platform/agentHost/test/common/changesetUri.test.ts
+@@ -6,6 +6,7 @@
+ import assert from 'assert';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+ import {
++	BASELINE_TURN_ID,
+ 	ChangesetKind,
+ 	buildChangesetUri,
+ 	buildCompareTurnsChangesetUri,
+@@ -43,10 +44,19 @@ suite('changesetUri', () => {
+ 		assert.throws(() => buildChangesetUri(sessionUri, 'with/slash'));
+ 		assert.throws(() => buildTurnChangesetUri(sessionUri, ''));
+ 		assert.throws(() => buildTurnChangesetUri(sessionUri, 'a/b'));
++		assert.throws(() => buildTurnChangesetUri(sessionUri, BASELINE_TURN_ID));
+ 		assert.throws(() => buildCompareTurnsChangesetUri(sessionUri, '', 't2'));
+ 		assert.throws(() => buildCompareTurnsChangesetUri(sessionUri, 't1', ''));
+ 		assert.throws(() => buildCompareTurnsChangesetUri(sessionUri, 'a/b', 't2'));
+ 		assert.throws(() => buildCompareTurnsChangesetUri(sessionUri, 't1', 'a/b'));
++		assert.throws(() => buildCompareTurnsChangesetUri(sessionUri, 't1', BASELINE_TURN_ID));
++	});
++
++	test('compare URI accepts BASELINE_TURN_ID on the original side', () => {
++		const uri = buildCompareTurnsChangesetUri(sessionUri, BASELINE_TURN_ID, 't2');
++		assert.strictEqual(uri, 'copilot:/abc-123/changeset/compare/baseline/t2');
++		assert.deepStrictEqual(parseCompareTurnsChangesetUri(uri),
++			{ sessionUri, originalTurnId: BASELINE_TURN_ID, modifiedTurnId: 't2' });
+ 	});
+ 
+ 	test('parseChangesetUri identifies the well-known kinds', () => {
+diff --git a/src/vs/platform/agentHost/test/node/agentHostChangesetService.test.ts b/src/vs/platform/agentHost/test/node/agentHostChangesetService.test.ts
+index 15a66d9de8f..f46a4ec6607 100644
+--- a/src/vs/platform/agentHost/test/node/agentHostChangesetService.test.ts
++++ b/src/vs/platform/agentHost/test/node/agentHostChangesetService.test.ts
+@@ -11,7 +11,7 @@ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/c
+ import { runWithFakedTimers } from '../../../../base/test/common/timeTravelScheduler.js';
+ import { NullLogService } from '../../../log/common/log.js';
+ import { AgentSession } from '../../common/agentService.js';
+-import { buildDefaultChangesetCatalogue, buildSessionChangesetUri, buildUncommittedChangesetUri } from '../../common/changesetUri.js';
++import { BASELINE_TURN_ID, buildDefaultChangesetCatalogue, buildSessionChangesetUri, buildUncommittedChangesetUri } from '../../common/changesetUri.js';
+ import { ActionEnvelope, ActionType } from '../../common/state/sessionActions.js';
+ import { SessionStatus } from '../../common/state/sessionState.js';
+ import { AgentHostChangesetService } from '../../node/agentHostChangesetService.js';
+@@ -796,10 +796,11 @@ suite('AgentHostChangesetService', () => {
+ 
+ 	suite('computeCompareTurnsChangeset', () => {
+ 
+-		function makeCheckpointService(pairs: Record<string, { parent: string; current: string } | undefined>) {
++		function makeCheckpointService(pairs: Record<string, { parent: string; current: string } | undefined>, baselineRef?: string) {
+ 			return {
+ 				...NULL_CHECKPOINT_SERVICE,
+ 				getTurnCheckpointPair: async (_session: URI, turnId: string) => pairs[turnId],
++				getBaselineCheckpointRef: async () => baselineRef,
+ 			};
+ 		}
+ 
+@@ -842,6 +843,62 @@ suite('AgentHostChangesetService', () => {
+ 			});
+ 		});
+ 
++		test('uses the baseline ref as the from-endpoint when original is BASELINE_TURN_ID', async () => {
++			const sessionStr = sessionUri.toString();
++			setupSession('file:///wd');
++
++			const db = new TestSessionDatabase();
++			await db.setMetadata(META_CHECKPOINT_WORKING_DIR, 'file:///wd');
++
++			const calls: Array<{ fromRef: string; toRef: string }> = [];
++			const gitService = createNoopGitService();
++			gitService.computeFileDiffsBetweenRefs = async (_wd, opts) => {
++				calls.push({ fromRef: opts.fromRef, toRef: opts.toRef });
++				return [];
++			};
++			const svc = disposables.add(new AgentHostChangesetService(
++				stateManager,
++				new NullLogService(),
++				createSessionDataService(db),
++				gitService,
++				makeCheckpointService({
++					'mod': { parent: 'ref-baseline', current: 'ref-mod' },
++				}, 'ref-baseline'),
++			));
++
++			const compareUri = await svc.computeCompareTurnsChangeset(sessionStr, BASELINE_TURN_ID, 'mod');
++
++			assert.strictEqual(compareUri, `${sessionStr}/changeset/compare/baseline/mod`);
++			assert.deepStrictEqual(calls, [{ fromRef: 'ref-baseline', toRef: 'ref-mod' }]);
++			const state = stateManager.getSnapshot(compareUri)?.state as { status: string } | undefined;
++			assert.strictEqual(state?.status, 'ready');
++		});
++
++		test('transitions to Error when original is BASELINE_TURN_ID but no baseline was captured', async () => {
++			const sessionStr = sessionUri.toString();
++			setupSession('file:///wd');
++
++			const gitService = createNoopGitService();
++			let gitCalls = 0;
++			gitService.computeFileDiffsBetweenRefs = async () => { gitCalls++; return undefined; };
++			const svc = disposables.add(new AgentHostChangesetService(
++				stateManager,
++				new NullLogService(),
++				createSessionDataService(new TestSessionDatabase()),
++				gitService,
++				makeCheckpointService({
++					'mod': { parent: 'ref-baseline', current: 'ref-mod' },
++				} /* no baseline */),
++			));
++
++			const compareUri = await svc.computeCompareTurnsChangeset(sessionStr, BASELINE_TURN_ID, 'mod');
++
++			const state = stateManager.getSnapshot(compareUri)?.state as { status: string; error?: { message: string } } | undefined;
++			assert.strictEqual(state?.status, 'error');
++			assert.ok(state?.error?.message.includes('baseline'), `expected error to name the missing baseline, got ${state?.error?.message}`);
++			assert.strictEqual(gitCalls, 0, 'git must not be invoked when the baseline is missing');
++		});
++
+ 		test('transitions to Error when either checkpoint is missing', async () => {
+ 			const sessionStr = sessionUri.toString();
+ 			setupSession('file:///wd');
+diff --git a/src/vs/platform/agentHost/test/node/sessionDatabase.test.ts b/src/vs/platform/agentHost/test/node/sessionDatabase.test.ts
+index b12f658b941..888ed2ea48f 100644
+--- a/src/vs/platform/agentHost/test/node/sessionDatabase.test.ts
++++ b/src/vs/platform/agentHost/test/node/sessionDatabase.test.ts
+@@ -448,6 +448,32 @@ suite('SessionDatabase', () => {
+ 		});
+ 	});
+ 
++	// ---- Turn checkpoint refs -------------------------------------------
++
++	suite('turn checkpoint refs', () => {
++
++		test('getTurnCheckpointRef falls back to `event_id` when the key is the SDK event id', async () => {
++			db = disposables.add(await SessionDatabase.open(':memory:'));
++			await db.createTurn('request_aaa');
++			await db.setTurnEventId('request_aaa', 'sdk-evt-1');
++			await db.setTurnCheckpointRef('request_aaa', 'ref-1');
++
++			assert.strictEqual(await db.getTurnCheckpointRef('sdk-evt-1'), 'ref-1');
++		});
++
++		test('getPreviousCheckpointRef falls back to `event_id` when the key is the SDK event id', async () => {
++			db = disposables.add(await SessionDatabase.open(':memory:'));
++			await db.createTurn('request_aaa');
++			await db.createTurn('request_bbb');
++			await db.setTurnEventId('request_aaa', 'sdk-evt-1');
++			await db.setTurnEventId('request_bbb', 'sdk-evt-2');
++			await db.setTurnCheckpointRef('request_aaa', 'ref-1');
++			await db.setTurnCheckpointRef('request_bbb', 'ref-2');
++
++			assert.strictEqual(await db.getPreviousCheckpointRef('sdk-evt-2'), 'ref-1');
++		});
++	});
++
+ 	// ---- Dispose --------------------------------------------------------
+ 
+ 	suite('dispose', () => {
