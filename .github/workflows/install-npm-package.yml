@@ -76,23 +76,36 @@ jobs:
         run: |
           set -euo pipefail
           target_dir="$GITHUB_WORKSPACE/environment/repo"
+          branch_name="${{ github.event.inputs.target_branch }}"
 
           if [ ! -d "$target_dir/node_modules" ]; then
             echo "node_modules was not created."
             exit 1
           fi
 
-          git -C "$target_dir" config user.name "github-actions[bot]"
-          git -C "$target_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git -C "$target_dir" add -f node_modules
+          if [ -d "$target_dir/.git" ]; then
+            git -C "$target_dir" config user.name "github-actions[bot]"
+            git -C "$target_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$target_dir" add -f node_modules
 
-          if git -C "$target_dir" diff --cached --quiet; then
-            echo "No changes to commit."
-            exit 0
+            if git -C "$target_dir" diff --cached --quiet; then
+              echo "No changes to commit in nested repository."
+              exit 0
+            fi
+
+            git -C "$target_dir" commit -m "chore: install npm dependencies"
+            git -C "$GITHUB_WORKSPACE" add -f environment/repo
+          else
+            git -C "$GITHUB_WORKSPACE" add -f --all "environment/repo/node_modules"
+
+            if git -C "$GITHUB_WORKSPACE" diff --cached --quiet; then
+              echo "No changes to commit in workspace."
+              exit 0
+            fi
           fi
 
-          git -C "$target_dir" commit -m "chore: install npm dependencies"
-          git add environment/repo
-          git commit -m "chore: update environment/repo submodule state"
-          git push origin "HEAD:${{ github.event.inputs.target_branch }}"
+          git -C "$GITHUB_WORKSPACE" commit -m "chore: update npm install artifacts"
+          git -C "$GITHUB_WORKSPACE" push origin "HEAD:$branch_name"
