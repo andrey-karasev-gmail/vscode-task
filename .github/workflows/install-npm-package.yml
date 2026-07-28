@@ -58,9 +58,12 @@ jobs:
           set -euo pipefail
           target_dir="$GITHUB_WORKSPACE/environment/repo"
 
-          rm -rf "$target_dir"
-          git clone --depth 1 https://github.com/microsoft/vscode.git "$target_dir"
-          rm -rf "$target_dir/.git"
+          if [ -d "$target_dir/.git" ]; then
+            echo "Using existing nested repository checkout"
+          else
+            rm -rf "$target_dir"
+            git clone --depth 1 https://github.com/microsoft/vscode.git "$target_dir"
+          fi
 
       - name: Install dependencies in environment/repo
         shell: bash
