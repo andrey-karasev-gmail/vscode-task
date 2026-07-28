@@ -32,7 +32,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -52,16 +51,24 @@ jobs:
           git fetch origin "$base_branch"
           git checkout -B "$branch_name" "origin/$base_branch"
 
-      - name: Install dependencies in environment/repo
+      - name: Prepare environment/repo checkout
         shell: bash
         run: |
           set -euo pipefail
           target_dir="$GITHUB_WORKSPACE/environment/repo"
 
-          if [ ! -d "$target_dir" ]; then
-            echo "Target directory not found: $target_dir"
-            exit 1
+          if [ -d "$target_dir/.git" ]; then
+            echo "Using existing nested repository checkout"
+          else
+            rm -rf "$target_dir"
+            git clone --depth 1 https://github.com/microsoft/vscode.git "$target_dir"
           fi
+
+      - name: Install dependencies in environment/repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$GITHUB_WORKSPACE/environment/repo"
 
           if [ ! -f "$target_dir/package.json" ]; then
             echo "No package.json found in $target_dir"
@@ -86,25 +93,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if [ -d "$target_dir/.git" ]; then
-            git -C "$target_dir" config user.name "github-actions[bot]"
-            git -C "$target_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git -C "$target_dir" add -f node_modules
+          git -C "$GITHUB_WORKSPACE" add -A environment/repo
 
-            if git -C "$target_dir" diff --cached --quiet; then
-              echo "No changes to commit in nested repository."
-              exit 0
-            fi
-
-            git -C "$target_dir" commit -m "chore: install npm dependencies"
-            git -C "$GITHUB_WORKSPACE" add -f environment/repo
-          else
-            git -C "$GITHUB_WORKSPACE" add -f --all "environment/repo/node_modules"
-
-            if git -C "$GITHUB_WORKSPACE" diff --cached --quiet; then
-              echo "No changes to commit in workspace."
-              exit 0
-            fi
+          if git -C "$GITHUB_WORKSPACE" diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
           fi
 
           git -C "$GITHUB_WORKSPACE" commit -m "chore: update npm install artifacts"
