@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install package in environment/repo
+      - name: Install dependencies in environment/repo
         shell: bash
         run: |
           set -euo pipefail
@@ -47,13 +47,7 @@ jobs:
           fi
 
           cd "$target_dir"
-
-          pkg="${{ github.event.inputs.package_name }}"
-          if [ -n "${{ github.event.inputs.package_version }}" ]; then
-            pkg="${pkg}@${{ github.event.inputs.package_version }}"
-          fi
-
-          npm install --no-save --ignore-scripts "$pkg"
+          npm install --ignore-scripts
 
       - name: Commit node_modules
         shell: bash
