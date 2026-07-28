@@ -99,7 +99,7 @@
 	},
 	// --- TypeScript ---
 	"js/ts.experimental.useTsgo": true,
-	"js/ts.tsdk.path": "node_modules/@typescript/native-preview",
+	"js/ts.tsdk.path": "node_modules/typescript/lib",
 	"js/ts.preferences.importModuleSpecifier": "relative",
 	"js/ts.preferences.quoteStyle": "single",
 	"js/ts.tsc.autoDetect": "off",
@@ -145,7 +145,8 @@
 		"eslint": "warning"
 	},
 	"git.worktreeIncludeFiles": [
-		"product.overrides.json"
+		"product.overrides.json",
+		"**/node_modules/**",
 	],
 	// --- GitHub ---
 	"githubPullRequests.experimental.createView": true,
@@ -156,6 +157,7 @@
 	],
 	"githubPullRequests.codingAgent.enabled": true,
 	"githubPullRequests.codingAgent.uiIntegration": true,
+	"githubPullRequests.enableAttestationCommits": true,
 	// --- Testing & Debugging ---
 	"testing.autoRun.mode": "rerun",
 	"debug.javascript.terminalOptions": {
@@ -213,7 +215,5 @@
 		".github/skills/.local": true,
 		".agents/skills/.local": true,
 		".claude/skills/.local": true,
-	},
-	"snyk.advanced.autoSelectOrganization": true,
-	"snyk.advanced.organization": "154b333a-2f04-49d0-bfe4-1310317a3e41"
+	}
 }
