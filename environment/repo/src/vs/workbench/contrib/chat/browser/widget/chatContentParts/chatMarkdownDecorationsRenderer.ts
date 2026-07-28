@@ -190,7 +190,7 @@ export class ChatMarkdownDecorationsRenderer {
 					{
 						location: widget.location,
 						agentId: agent.id,
-						...widget.getSelectedModelRequestOptions(),
+						userSelectedModelId: widget.input.currentLanguageModel,
 						modeInfo: widget.input.currentModeInfo
 					});
 			}));
@@ -227,7 +227,7 @@ export class ChatMarkdownDecorationsRenderer {
 				location: widget.location,
 				agentId: agent.id,
 				slashCommand: args.command,
-				...widget.getSelectedModelRequestOptions(),
+				userSelectedModelId: widget.input.currentLanguageModel,
 				modeInfo: widget.input.currentModeInfo
 			});
 		}));
@@ -245,7 +245,7 @@ export class ChatMarkdownDecorationsRenderer {
 			return;
 		}
 
-		const inlineAnchor = store.add(this.instantiationService.createInstance(InlineAnchorWidget, a, data, undefined, undefined));
+		const inlineAnchor = store.add(this.instantiationService.createInstance(InlineAnchorWidget, a, data, undefined));
 		store.add(this.chatMarkdownAnchorService.register(inlineAnchor));
 	}
 

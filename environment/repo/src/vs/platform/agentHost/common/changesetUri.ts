@@ -3,8 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { localize } from '../../../nls.js';
-import { readSessionGitState, readSessionWorkspaceless, SessionLifecycle, type Changeset, type ISessionGitState, type ISessionWithDefaultChat, type URI } from './state/sessionState.js';
+import { localize } from "../../../nls.js";
+import type { ChangesetSummary, URI } from "./state/sessionState.js";
 
 /**
  * Helpers for building / parsing the URI clients subscribe to in order to
@@ -27,98 +27,78 @@ import { readSessionGitState, readSessionWorkspaceless, SessionLifecycle, type C
  * is disposed (the reverse-lookup is just a string-prefix scan).
  */
 
-/** /** Stable id of the catalogue entry for the branch changeset. */
-const BRANCH_CHANGESET_ID = 'branch';
+/** Stable id of the catalogue entry for the session-wide changeset. */
+const SESSION_CHANGESET_ID = "session";
 
 /** Stable id of the catalogue entry for the uncommitted-changes changeset. */
-const UNCOMMITTED_CHANGESET_ID = 'uncommitted';
+const UNCOMMITTED_CHANGESET_ID = "uncommitted";
 
-/** Stable id of the catalogue entry for the session-wide changeset. */
-const SESSION_CHANGESET_ID = 'session';
+/** Reserved baseline sentinel for comparing against session start (turn/0). */
+export const BASELINE_TURN_ID = "baseline";
 
 /** Path prefix used by per-turn changeset URIs (`turn/<turnId>`). */
-const TURN_CHANGESET_PREFIX = 'turn/';
+const TURN_CHANGESET_PREFIX = "turn/";
 
 /** Template variable name used inside the per-turn URI template. */
-const TURN_TEMPLATE_VARIABLE = '{turnId}';
+const TURN_TEMPLATE_VARIABLE = "{turnId}";
 
 /** Path prefix used by compare-turns changeset URIs (`compare/<originalTurnId>/<modifiedTurnId>`). */
-const COMPARE_CHANGESET_PREFIX = 'compare/';
+const COMPARE_CHANGESET_PREFIX = "compare/";
 
 /** Template variable name for the original turn in the compare-turns URI template. */
-const COMPARE_ORIGINAL_TEMPLATE_VARIABLE = '{originalTurnId}';
+const COMPARE_ORIGINAL_TEMPLATE_VARIABLE = "{originalTurnId}";
 
 /** Template variable name for the modified turn in the compare-turns URI template. */
-const COMPARE_MODIFIED_TEMPLATE_VARIABLE = '{modifiedTurnId}';
-
-/** Localized human-readable label for the branch changeset entry. */
-export const branchChangesetLabel = (): string => localize('branchChangeset.label', "Branch Changes");
+const COMPARE_MODIFIED_TEMPLATE_VARIABLE = "{modifiedTurnId}";
 
 /** Localized human-readable label for the session-wide changeset entry. */
-export const sessionChangesetLabel = (): string => localize('sessionChangeset.label', "All Changes");
-
-/** Localized human-readable description for the session-wide changeset entry. */
-export const sessionChangesetDescription = (): string => localize('sessionChangeset.description', "Show all changes made in this session");
+export const sessionChangesetLabel = (): string =>
+	localize("branchChangeset.label", "Branch Changes");
 
 /** Localized human-readable label for the uncommitted-changes changeset entry. */
-export const uncommittedChangesetLabel = (): string => localize('uncommittedChangeset.label', "Uncommitted Changes");
+export const uncommittedChangesetLabel = (): string =>
+	localize("uncommittedChangeset.label", "Uncommitted Changes");
 
 /** Localized human-readable description for the uncommitted-changes changeset entry. */
-export const uncommittedChangesetDescription = (): string => localize('uncommittedChangeset.description', "Show uncommitted changes in this session");
-
-/** Localized human-readable label for the per-turn changeset template entry. */
-export const thisTurnChangesetLabel = (): string => localize('thisTurnChangeset.label', "This Turn");
-
-/** Localized human-readable description for the per-turn changeset template entry. */
-export const thisTurnChangesetDescription = (): string => localize('thisTurnChangeset.description', "Show changes made in this turn");
-
-/** Localized human-readable label for the compare-turns changeset template entry. */
-export const compareTurnsChangesetLabel = (): string => localize('compareTurnsChangeset.label', "Compare Turns");
-
-/** Localized human-readable description for the compare-turns changeset template entry. */
-export const compareTurnsChangesetDescription = (): string => localize('compareTurnsChangeset.description', "Show changes made between different turns");
+export const uncommittedChangesetDescription = (): string =>
+	localize(
+		"uncommittedChangeset.description",
+		"Show uncommitted changes in this session",
+	);
 
 /**
  * Returns the description shown next to the `Branch Changes` catalogue
- * entry. Prefers `${branchName} → ${baseBranchName}` when both values
- * are known (typical worktree-isolation case). If `baseBranchName` is
- * unknown, falls back to `${branchName} → ${upstreamBranchName}` when an
- * upstream is available. Finally falls back to `branchName` alone.
- * Returns `undefined` only when no branch name is known at all, so
- * callers can omit the description entirely.
+ * entry. When both `branchName` and `baseBranchName` are known
+ * (typical worktree-isolation case), formats as `${branchName} → ${baseBranchName}`.
+ * Falls back to `branchName` alone when the base branch is unknown
+ * (non-worktree session, or a session whose working copy has no
+ * `refs/remotes/origin/HEAD`). Returns `undefined` only when no branch
+ * name is known at all, so callers can omit the description entirely.
  */
-export function formatBranchChangesetDescription(gitState: ISessionGitState): string | undefined {
-	const { baseBranchName, branchName, upstreamBranchName } = gitState;
-
-	// Use branch name
-	if (baseBranchName && branchName) {
-		return `${branchName} → ${baseBranchName}`;
+export function formatSessionChangesetDescription(
+	branchName: string | undefined,
+	baseBranchName: string | undefined,
+): string | undefined {
+	if (!branchName || !baseBranchName) {
+		return branchName;
 	}
-
-	// Use upstream branch name
-	if (upstreamBranchName && branchName) {
-		return `${branchName} → ${upstreamBranchName}`;
+	if (branchName === baseBranchName) {
+		return branchName;
 	}
-
-	return branchName;
+	return `${branchName} → ${baseBranchName}`;
 }
 
 /** Marker injected into a changeset URI's path. */
-const CHANGESET_PATH_SEGMENT = '/changeset/';
+const CHANGESET_PATH_SEGMENT = "/changeset/";
 
 /** Discriminates the well-known changeset URI shapes. */
 export const enum ChangesetKind {
-	Branch = 'branch',
-	Uncommitted = 'uncommitted',
-	Session = 'session',
-	Turn = 'turn',
-	Compare = 'compare-turns',
+	Session = "session",
+	Uncommitted = "uncommitted",
+	Turn = "turn",
+	Compare = "compare",
 	/** Producer-defined id we don't recognise (single-segment only). */
-	Unknown = 'unknown',
-}
-
-export function buildBranchChangesetUri(sessionUri: URI): URI {
-	return `${sessionUri}${CHANGESET_PATH_SEGMENT}${BRANCH_CHANGESET_ID}`;
+	Unknown = "unknown",
 }
 
 /** Returns the subscribable URI for the session-wide changeset. */
@@ -142,8 +122,15 @@ export function buildTurnChangesetUriTemplate(sessionUri: URI): URI {
 
 /** Returns the subscribable URI for the per-turn changeset of `turnId`. */
 export function buildTurnChangesetUri(sessionUri: URI, turnId: string): URI {
-	if (!turnId || turnId.includes('/')) {
-		throw new Error(`buildTurnChangesetUri: turnId must be non-empty and not contain '/' (got ${JSON.stringify(turnId)})`);
+	if (!turnId || turnId.includes("/")) {
+		throw new Error(
+			`buildTurnChangesetUri: turnId must be non-empty and not contain '/' (got ${JSON.stringify(turnId)})`,
+		);
+	}
+	if (turnId === BASELINE_TURN_ID) {
+		throw new Error(
+			`buildTurnChangesetUri: turnId must not be the reserved baseline sentinel (got ${JSON.stringify(turnId)})`,
+		);
 	}
 	return `${sessionUri}${CHANGESET_PATH_SEGMENT}${TURN_CHANGESET_PREFIX}${turnId}`;
 }
@@ -162,13 +149,33 @@ export function buildCompareTurnsChangesetUriTemplate(sessionUri: URI): URI {
  * Returns the subscribable URI for the compare-turns changeset between
  * `originalTurnId` (the "from" endpoint) and `modifiedTurnId` (the "to"
  * endpoint). Diff direction is `originalTurnId → modifiedTurnId`.
+ *
+ * `originalTurnId` may be the special {@link BASELINE_TURN_ID} sentinel
+ * to diff against session start (turn/0). `modifiedTurnId` must be a
+ * regular turn id.
  */
-export function buildCompareTurnsChangesetUri(sessionUri: URI, originalTurnId: string, modifiedTurnId: string): URI {
-	if (!originalTurnId || originalTurnId.includes('/')) {
-		throw new Error(`buildCompareTurnsChangesetUri: originalTurnId must be non-empty and not contain '/' (got ${JSON.stringify(originalTurnId)})`);
+export function buildCompareTurnsChangesetUri(
+	sessionUri: URI,
+	originalTurnId: string,
+	modifiedTurnId: string,
+): URI {
+	if (
+		!originalTurnId ||
+		(originalTurnId !== BASELINE_TURN_ID && originalTurnId.includes("/"))
+	) {
+		throw new Error(
+			`buildCompareTurnsChangesetUri: originalTurnId must be non-empty and not contain '/' or be '${BASELINE_TURN_ID}' (got ${JSON.stringify(originalTurnId)})`,
+		);
 	}
-	if (!modifiedTurnId || modifiedTurnId.includes('/')) {
-		throw new Error(`buildCompareTurnsChangesetUri: modifiedTurnId must be non-empty and not contain '/' (got ${JSON.stringify(modifiedTurnId)})`);
+	if (!modifiedTurnId || modifiedTurnId.includes("/")) {
+		throw new Error(
+			`buildCompareTurnsChangesetUri: modifiedTurnId must be non-empty and not contain '/' (got ${JSON.stringify(modifiedTurnId)})`,
+		);
+	}
+	if (modifiedTurnId === BASELINE_TURN_ID) {
+		throw new Error(
+			`buildCompareTurnsChangesetUri: modifiedTurnId must not be the reserved baseline sentinel (got ${JSON.stringify(modifiedTurnId)})`,
+		);
 	}
 	return `${sessionUri}${CHANGESET_PATH_SEGMENT}${COMPARE_CHANGESET_PREFIX}${originalTurnId}/${modifiedTurnId}`;
 }
@@ -180,10 +187,12 @@ export function buildCompareTurnsChangesetUri(sessionUri: URI, originalTurnId: s
  */
 export function buildChangesetUri(sessionUri: URI, changesetId: string): URI {
 	if (!changesetId) {
-		throw new Error('buildChangesetUri: changesetId must be non-empty');
+		throw new Error("buildChangesetUri: changesetId must be non-empty");
 	}
-	if (changesetId.includes('/')) {
-		throw new Error(`buildChangesetUri: changesetId must not contain '/' (got ${JSON.stringify(changesetId)})`);
+	if (changesetId.includes("/")) {
+		throw new Error(
+			`buildChangesetUri: changesetId must not contain '/' (got ${JSON.stringify(changesetId)})`,
+		);
 	}
 	return `${sessionUri}${CHANGESET_PATH_SEGMENT}${changesetId}`;
 }
@@ -192,7 +201,18 @@ export function buildChangesetUri(sessionUri: URI, changesetId: string): URI {
  * Parses a changeset URI back into `(sessionUri, changesetId, kind)`,
  * or returns `undefined` if `uri` is not a changeset URI we recognise.
  */
-export function parseChangesetUri(uri: URI): { sessionUri: URI; changesetId: string; kind: ChangesetKind; turnId?: string; originalTurnId?: string; modifiedTurnId?: string } | undefined {
+export function parseChangesetUri(
+	uri: URI,
+):
+	| {
+			sessionUri: URI;
+			changesetId: string;
+			kind: ChangesetKind;
+			turnId?: string;
+			originalTurnId?: string;
+			modifiedTurnId?: string;
+	  }
+	| undefined {
 	const idx = uri.lastIndexOf(CHANGESET_PATH_SEGMENT);
 	if (idx < 0) {
 		return undefined;
@@ -202,40 +222,50 @@ export function parseChangesetUri(uri: URI): { sessionUri: URI; changesetId: str
 		return undefined;
 	}
 	const sessionUri = uri.slice(0, idx);
-	if (changesetId === BRANCH_CHANGESET_ID) {
-		return { sessionUri, changesetId, kind: ChangesetKind.Branch };
+	if (changesetId === SESSION_CHANGESET_ID) {
+		return { sessionUri, changesetId, kind: ChangesetKind.Session };
 	}
 	if (changesetId === UNCOMMITTED_CHANGESET_ID) {
 		return { sessionUri, changesetId, kind: ChangesetKind.Uncommitted };
 	}
-	if (changesetId === SESSION_CHANGESET_ID) {
-		return { sessionUri, changesetId, kind: ChangesetKind.Session };
-	}
 	if (changesetId.startsWith(TURN_CHANGESET_PREFIX)) {
 		const turnId = changesetId.slice(TURN_CHANGESET_PREFIX.length);
 		// Reject the unexpanded template and any tail with extra segments.
-		if (!turnId || turnId.includes('/') || turnId === TURN_TEMPLATE_VARIABLE) {
+		if (!turnId || turnId.includes("/") || turnId === TURN_TEMPLATE_VARIABLE) {
 			return undefined;
 		}
 		return { sessionUri, changesetId, kind: ChangesetKind.Turn, turnId };
 	}
 	if (changesetId.startsWith(COMPARE_CHANGESET_PREFIX)) {
 		const tail = changesetId.slice(COMPARE_CHANGESET_PREFIX.length);
-		const parts = tail.split('/');
+		const parts = tail.split("/");
 		// Reject anything that isn't exactly `<originalTurnId>/<modifiedTurnId>`,
 		// and reject unexpanded template variables on either side.
 		if (parts.length !== 2) {
 			return undefined;
 		}
 		const [originalTurnId, modifiedTurnId] = parts;
-		if (!originalTurnId || !modifiedTurnId
-			|| originalTurnId === COMPARE_ORIGINAL_TEMPLATE_VARIABLE
-			|| modifiedTurnId === COMPARE_MODIFIED_TEMPLATE_VARIABLE) {
+		// originalTurnId may be BASELINE_TURN_ID; modifiedTurnId must be a regular turn id.
+		// Both must be non-empty and not contain template variables.
+		if (
+			!originalTurnId ||
+			!modifiedTurnId ||
+			(originalTurnId !== BASELINE_TURN_ID &&
+				originalTurnId === COMPARE_ORIGINAL_TEMPLATE_VARIABLE) ||
+			modifiedTurnId === COMPARE_MODIFIED_TEMPLATE_VARIABLE ||
+			modifiedTurnId === BASELINE_TURN_ID
+		) {
 			return undefined;
 		}
-		return { sessionUri, changesetId, kind: ChangesetKind.Compare, originalTurnId, modifiedTurnId };
+		return {
+			sessionUri,
+			changesetId,
+			kind: ChangesetKind.Compare,
+			originalTurnId,
+			modifiedTurnId,
+		};
 	}
-	if (changesetId.includes('/')) {
+	if (changesetId.includes("/")) {
 		return undefined;
 	}
 	return { sessionUri, changesetId, kind: ChangesetKind.Unknown };
@@ -257,7 +287,9 @@ export function isUncommittedChangesetUri(uri: URI): boolean {
 }
 
 /** Returns the parsed turn id when `uri` is a per-turn changeset URI. */
-export function parseTurnChangesetUri(uri: URI): { sessionUri: URI; turnId: string } | undefined {
+export function parseTurnChangesetUri(
+	uri: URI,
+): { sessionUri: URI; turnId: string } | undefined {
 	const parsed = parseChangesetUri(uri);
 	if (parsed?.kind !== ChangesetKind.Turn || parsed.turnId === undefined) {
 		return undefined;
@@ -266,12 +298,24 @@ export function parseTurnChangesetUri(uri: URI): { sessionUri: URI; turnId: stri
 }
 
 /** Returns the parsed turn ids when `uri` is a compare-turns changeset URI. */
-export function parseCompareTurnsChangesetUri(uri: URI): { sessionUri: URI; originalTurnId: string; modifiedTurnId: string } | undefined {
+export function parseCompareTurnsChangesetUri(
+	uri: URI,
+):
+	| { sessionUri: URI; originalTurnId: string; modifiedTurnId: string }
+	| undefined {
 	const parsed = parseChangesetUri(uri);
-	if (parsed?.kind !== ChangesetKind.Compare || parsed.originalTurnId === undefined || parsed.modifiedTurnId === undefined) {
+	if (
+		parsed?.kind !== ChangesetKind.Compare ||
+		parsed.originalTurnId === undefined ||
+		parsed.modifiedTurnId === undefined
+	) {
 		return undefined;
 	}
-	return { sessionUri: parsed.sessionUri, originalTurnId: parsed.originalTurnId, modifiedTurnId: parsed.modifiedTurnId };
+	return {
+		sessionUri: parsed.sessionUri,
+		originalTurnId: parsed.originalTurnId,
+		modifiedTurnId: parsed.modifiedTurnId,
+	};
 }
 
 /**
@@ -292,79 +336,18 @@ export function parseCompareTurnsChangesetUri(uri: URI): { sessionUri: URI; orig
  * compare-turns diffs construct the URI themselves from two known
  * turn ids and subscribe directly.
  */
-export function buildDefaultChangesetCatalog(sessionUri: URI, state?: ISessionWithDefaultChat): Changeset[] {
-	// Session that failed to create
-	if (!state || state.lifecycle === SessionLifecycle.CreationFailed) {
-		return [];
-	}
-
-	// New Session
-	if (state.lifecycle === SessionLifecycle.Creating) {
-		if (readSessionWorkspaceless(state._meta)) {
-			// Quick chat
-			return [];
-		}
-
-		// Uncommitted changes
-		return [{
-			label: uncommittedChangesetLabel(),
-			description: uncommittedChangesetDescription(),
-			uriTemplate: buildUncommittedChangesetUri(sessionUri),
-			changeKind: ChangesetKind.Uncommitted
-		}];
-	}
-
-	const gitState = readSessionGitState(state._meta);
-
-	if (!gitState) {
-		// No git repository
-		return [{
-			label: sessionChangesetLabel(),
-			description: sessionChangesetDescription(),
-			uriTemplate: buildSessionChangesetUri(sessionUri),
-			changeKind: ChangesetKind.Session
-		},
-		{
-			label: thisTurnChangesetLabel(),
-			description: thisTurnChangesetDescription(),
-			uriTemplate: buildTurnChangesetUriTemplate(sessionUri),
-			changeKind: ChangesetKind.Turn
-		}] satisfies Changeset[];
-	}
-
+export function buildDefaultChangesetCatalogue(
+	sessionUri: URI,
+): ChangesetSummary[] {
 	return [
 		{
-			label: branchChangesetLabel(),
-			description: gitState
-				? formatBranchChangesetDescription(gitState)
-				: undefined,
-			uriTemplate: buildBranchChangesetUri(sessionUri),
-			changeKind: ChangesetKind.Branch,
-			capabilities: { review: {} }
+			label: sessionChangesetLabel(),
+			uriTemplate: buildSessionChangesetUri(sessionUri),
 		},
 		{
 			label: uncommittedChangesetLabel(),
-			description: uncommittedChangesetDescription(),
 			uriTemplate: buildUncommittedChangesetUri(sessionUri),
-			changeKind: ChangesetKind.Uncommitted
+			description: uncommittedChangesetDescription(),
 		},
-		{
-			label: sessionChangesetLabel(),
-			description: sessionChangesetDescription(),
-			uriTemplate: buildSessionChangesetUri(sessionUri),
-			changeKind: ChangesetKind.Session
-		},
-		{
-			label: thisTurnChangesetLabel(),
-			description: thisTurnChangesetDescription(),
-			uriTemplate: buildTurnChangesetUriTemplate(sessionUri),
-			changeKind: ChangesetKind.Turn
-		},
-		{
-			label: compareTurnsChangesetLabel(),
-			description: compareTurnsChangesetDescription(),
-			uriTemplate: buildCompareTurnsChangesetUriTemplate(sessionUri),
-			changeKind: ChangesetKind.Compare
-		}
-	] satisfies Changeset[];
+	];
 }

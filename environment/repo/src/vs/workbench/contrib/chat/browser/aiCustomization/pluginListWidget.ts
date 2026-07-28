@@ -15,7 +15,7 @@ import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
 import { Button, ButtonWithDropdown } from '../../../../../base/browser/ui/button/button.js';
 import { defaultButtonStyles, defaultCheckboxStyles, defaultInputBoxStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
-import { autorun, runOnChange } from '../../../../../base/common/observable.js';
+import { autorun } from '../../../../../base/common/observable.js';
 import { IOpenerService } from '../../../../../platform/opener/common/opener.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { InputBox } from '../../../../../base/browser/ui/inputbox/inputBox.js';
@@ -42,7 +42,6 @@ import { Checkbox } from '../../../../../base/browser/ui/toggle/toggle.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { ChatConfiguration } from '../../common/constants.js';
 import { IAICustomizationItemsModel } from './aiCustomizationItemsModel.js';
-import { GalleryItemInstallState, GalleryItemRenderer, IGalleryItemProvider } from './galleryItemRenderer.js';
 
 const $ = DOM.$;
 
@@ -100,7 +99,7 @@ class PluginItemDelegate implements IListVirtualDelegate<IPluginListEntry> {
 			return 'pluginGroupHeader';
 		}
 		if (element.type === 'marketplace-item') {
-			return PLUGIN_MARKETPLACE_ITEM_TEMPLATE_ID;
+			return 'pluginMarketplaceItem';
 		}
 		if (element.type === 'remote-item') {
 			return 'pluginRemoteItem';
@@ -282,55 +281,100 @@ class PluginRemoteItemRenderer implements IListRenderer<IPluginRemoteItemEntry, 
 
 //#endregion
 
-//#region Marketplace Plugin Renderer
+//#region Marketplace Plugin Renderer (reuses .mcp-gallery-item CSS)
 
-const PLUGIN_MARKETPLACE_ITEM_TEMPLATE_ID = 'pluginMarketplaceItem';
+interface IPluginMarketplaceItemTemplateData {
+	readonly container: HTMLElement;
+	readonly name: HTMLElement;
+	readonly publisher: HTMLElement;
+	readonly description: HTMLElement;
+	readonly installButton: Button;
+	readonly elementDisposables: DisposableStore;
+	readonly templateDisposables: DisposableStore;
+}
 
-/** Adapts a marketplace plugin entry to the shared gallery row renderer. */
-class PluginMarketplaceItemProvider implements IGalleryItemProvider<IPluginMarketplaceItemEntry> {
+class PluginMarketplaceItemRenderer implements IListRenderer<IPluginMarketplaceItemEntry, IPluginMarketplaceItemTemplateData> {
+	readonly templateId = 'pluginMarketplaceItem';
 
 	constructor(
 		private readonly pluginInstallService: IPluginInstallService,
 		private readonly agentPluginService: IAgentPluginService,
 	) { }
 
-	getLabel(element: IPluginMarketplaceItemEntry): string {
-		return element.item.name;
+	renderTemplate(container: HTMLElement): IPluginMarketplaceItemTemplateData {
+		container.classList.add('mcp-server-item', 'mcp-gallery-item', 'extension-list-item');
+		const details = DOM.append(container, $('.details'));
+		const headerContainer = DOM.append(details, $('.header-container'));
+		const header = DOM.append(headerContainer, $('.header'));
+		const name = DOM.append(header, $('span.name'));
+		const description = DOM.append(details, $('.description.ellipsis'));
+		const publisherContainer = DOM.append(details, $('.publisher-container'));
+		const publisher = DOM.append(publisherContainer, $('span.publisher-name.mcp-gallery-publisher'));
+		const actionContainer = DOM.append(container, $('.mcp-gallery-action'));
+		const installButton = new Button(actionContainer, { ...defaultButtonStyles, supportIcons: true });
+		installButton.element.classList.add('mcp-gallery-install-button');
+
+		const templateDisposables = new DisposableStore();
+		templateDisposables.add(installButton);
+
+		return { container, name, publisher, description, installButton, elementDisposables: new DisposableStore(), templateDisposables };
 	}
 
-	getPublisherDisplayName(element: IPluginMarketplaceItemEntry): string | undefined {
-		return element.item.marketplace;
-	}
+	renderElement(element: IPluginMarketplaceItemEntry, _index: number, templateData: IPluginMarketplaceItemTemplateData): void {
+		templateData.elementDisposables.clear();
 
-	getDescription(element: IPluginMarketplaceItemEntry): string | undefined {
-		return element.item.description;
-	}
+		templateData.name.textContent = element.item.name;
+		templateData.publisher.textContent = element.item.marketplace ? localize('byPublisher', "by {0}", element.item.marketplace) : '';
+		templateData.description.textContent = element.item.description || '';
 
-	getInstallState(element: IPluginMarketplaceItemEntry): GalleryItemInstallState {
-		const installUri = this.pluginInstallService.getPluginInstallUri(this._toInstallable(element.item));
-		const isInstalled = this.agentPluginService.plugins.get().some(p => isEqual(p.uri, installUri));
-		return isInstalled ? GalleryItemInstallState.Installed : GalleryItemInstallState.Uninstalled;
-	}
-
-	async install(element: IPluginMarketplaceItemEntry): Promise<void> {
-		await this.pluginInstallService.installPlugin({ ...this._toInstallable(element.item), readmeUri: element.item.readmeUri });
-	}
-
-	onDidChangeInstallState(_element: IPluginMarketplaceItemEntry, listener: () => void) {
-		return runOnChange(this.agentPluginService.plugins, () => listener());
-	}
-
-	private _toInstallable(item: IMarketplacePluginItem) {
-		return {
-			name: item.name,
-			description: item.description,
+		// Check if the plugin is already installed by comparing install URIs
+		const installUri = this.pluginInstallService.getPluginInstallUri({
+			name: element.item.name,
+			description: element.item.description,
 			version: '',
-			sourceDescriptor: item.sourceDescriptor,
-			source: item.source,
-			marketplace: item.marketplace,
-			marketplaceReference: item.marketplaceReference,
-			marketplaceType: item.marketplaceType,
-		};
+			sourceDescriptor: element.item.sourceDescriptor,
+			source: element.item.source,
+			marketplace: element.item.marketplace,
+			marketplaceReference: element.item.marketplaceReference,
+			marketplaceType: element.item.marketplaceType,
+		});
+		const isAlreadyInstalled = this.agentPluginService.plugins.get().some(p => isEqual(p.uri, installUri));
+
+		if (isAlreadyInstalled) {
+			templateData.installButton.label = localize('installed', "Installed");
+			templateData.installButton.enabled = false;
+			return;
+		}
+
+		templateData.installButton.label = localize('install', "Install");
+		templateData.installButton.enabled = true;
+
+		templateData.elementDisposables.add(templateData.installButton.onDidClick(async () => {
+			templateData.installButton.label = localize('installing', "Installing...");
+			templateData.installButton.enabled = false;
+			try {
+				await this.pluginInstallService.installPlugin({
+					name: element.item.name,
+					description: element.item.description,
+					version: '',
+					sourceDescriptor: element.item.sourceDescriptor,
+					source: element.item.source,
+					marketplace: element.item.marketplace,
+					marketplaceReference: element.item.marketplaceReference,
+					marketplaceType: element.item.marketplaceType,
+					readmeUri: element.item.readmeUri,
+				});
+				templateData.installButton.label = localize('installed', "Installed");
+			} catch (_e) {
+				templateData.installButton.label = localize('install', "Install");
+				templateData.installButton.enabled = true;
+			}
+		}));
+	}
+
+	disposeTemplate(templateData: IPluginMarketplaceItemTemplateData): void {
+		templateData.elementDisposables.dispose();
+		templateData.templateDisposables.dispose();
 	}
 }
 
@@ -393,7 +437,6 @@ export class PluginListWidget extends Disposable {
 	private readonly disabledLinkListener = this._register(new MutableDisposable());
 	private buttonContainer!: HTMLElement;
 	private browseButton!: Button;
-	private backButton!: Button;
 	private addButtonContainer!: HTMLElement;
 	private addButtonSimple!: Button;
 	private addButton!: ButtonWithDropdown;
@@ -460,7 +503,7 @@ export class PluginListWidget extends Disposable {
 		sectionTitleDescription.appendChild(document.createTextNode(' '));
 		this.sectionLink = DOM.append(sectionTitleDescription, $('a.section-title-link')) as HTMLAnchorElement;
 		this.sectionLink.textContent = localize('learnMorePlugins', "Learn more about agent plugins");
-		this.sectionLink.href = 'https://code.visualstudio.com/docs/agent-customization/agent-plugins?referrer=in-product';
+		this.sectionLink.href = 'https://code.visualstudio.com/docs/copilot/customization/agent-plugins';
 		this._register(DOM.addDisposableListener(this.sectionLink, 'click', (e) => {
 			e.preventDefault();
 			const href = this.sectionLink.href;
@@ -512,15 +555,6 @@ export class PluginListWidget extends Disposable {
 		// Button container (Browse Marketplace + Add actions + Create Plugin)
 		this.buttonContainer = DOM.append(this.searchAndButtonContainer, $('.list-button-group'));
 
-		// Back button (visible only in marketplace browse mode)
-		const backButtonContainer = DOM.append(this.buttonContainer, $('.list-add-button-container'));
-		const backToInstalledLabel = localize('backToInstalledPlugins', "Back to Installed Plugins");
-		this.backButton = this._register(new Button(backButtonContainer, { ...defaultButtonStyles, secondary: true, supportIcons: true, title: backToInstalledLabel, ariaLabel: backToInstalledLabel }));
-		this.backButton.label = `$(${Codicon.arrowLeft.id}) ${localize('pluginBrowseBack', "Back")}`;
-		this.backButton.element.classList.add('list-add-button');
-		backButtonContainer.style.display = 'none';
-		this._register(this.backButton.onDidClick(() => this.toggleBrowseMode(false)));
-
 		const browseButtonContainer = DOM.append(this.buttonContainer, $('.list-add-button-container'));
 		const browseMarketplaceLabel = localize('browseMarketplace', "Browse Marketplace");
 		this.browseButton = this._register(new Button(browseButtonContainer, { ...defaultButtonStyles, secondary: true, supportIcons: true, title: browseMarketplaceLabel, ariaLabel: browseMarketplaceLabel }));
@@ -555,6 +589,8 @@ export class PluginListWidget extends Disposable {
 		// Empty state
 		this.emptyContainer = DOM.append(this.element, $('.mcp-empty-state'));
 		const emptyHeader = DOM.append(this.emptyContainer, $('.empty-state-header'));
+		const emptyIcon = DOM.append(emptyHeader, $('.empty-icon'));
+		emptyIcon.classList.add(...ThemeIcon.asClassNameArray(pluginIcon));
 		this.emptyText = DOM.append(emptyHeader, $('.empty-text'));
 		this.emptySubtext = DOM.append(this.emptyContainer, $('.empty-subtext'));
 
@@ -577,7 +613,7 @@ export class PluginListWidget extends Disposable {
 		const groupHeaderRenderer = new CustomizationGroupHeaderRenderer<IPluginGroupHeaderEntry>('pluginGroupHeader', this.hoverService);
 		const installedRenderer = new PluginInstalledItemRenderer(this.harnessService);
 		const remoteRenderer = new PluginRemoteItemRenderer();
-		const marketplaceRenderer = new GalleryItemRenderer<IPluginMarketplaceItemEntry>(PLUGIN_MARKETPLACE_ITEM_TEMPLATE_ID, new PluginMarketplaceItemProvider(this.pluginInstallService, this.agentPluginService));
+		const marketplaceRenderer = new PluginMarketplaceItemRenderer(this.pluginInstallService, this.agentPluginService);
 
 		this.list = this._register(this.instantiationService.createInstance(
 			WorkbenchList<IPluginListEntry>,
@@ -809,14 +845,7 @@ export class PluginListWidget extends Disposable {
 				label: localize('installFromSource', "Install Plugin from Source"),
 				tooltip: localize('installFromSource', "Install Plugin from Source"),
 				icon: Codicon.add,
-				run: async () => {
-					const installed = await this.commandService.executeCommand<boolean>('workbench.action.chat.installPluginFromSource', { skipReveal: true });
-					// Return to the installed list so the newly installed plugin is
-					// visible — source-installed plugins may not appear in the marketplace.
-					if (installed && this.browseMode) {
-						this.exitBrowseMode();
-					}
-				},
+				run: () => this.commandService.executeCommand('workbench.action.chat.installPluginFromSource'),
 			},
 		];
 	}
@@ -866,7 +895,6 @@ export class PluginListWidget extends Disposable {
 		this.searchQuery = '';
 
 		this.browseButton.element.parentElement!.style.display = browse ? 'none' : '';
-		this.backButton.element.parentElement!.style.display = browse ? '' : 'none';
 
 		this.searchInput.setPlaceHolder(browse
 			? localize('searchMarketplacePlaceholder', "Search plugin marketplace...")

@@ -22,7 +22,6 @@ import { Menus } from '../../../browser/menus.js';
 import { isAgentHostProvider, LOCAL_AGENT_HOST_PROVIDER_ID } from '../../../common/agentHostSessionsProvider.js';
 import { SessionsWelcomeVisibleContext, IsPhoneLayoutContext } from '../../../common/contextkeys.js';
 import { ISessionsManagementService } from '../../../services/sessions/common/sessionsManagement.js';
-import { ISessionsService } from '../../../services/sessions/browser/sessionsService.js';
 import { ISession } from '../../../services/sessions/common/session.js';
 import { ISessionsProvidersService } from '../../../services/sessions/browser/sessionsProvidersService.js';
 import { IsAuxiliaryWindowContext } from '../../../../workbench/common/contextkeys.js';
@@ -42,11 +41,6 @@ interface ISessionTerminalInfo {
 	readonly cwd: URI;
 	/** When set, the terminal should be created on the agent host rather than locally. */
 	readonly agentHostCwd?: URI;
-}
-
-interface IPendingTerminalOperation {
-	count: number;
-	replaced: boolean;
 }
 
 /**
@@ -76,22 +70,16 @@ function getSessionTerminalInfo(session: ISession | undefined, reader?: IReader)
 /**
  * Manages terminal instances in the sessions window, ensuring:
  * - A terminal exists for the active session's worktree (or repository if no worktree).
- * - Terminals are tracked per session id and shown/hidden based on that association.
- * - Terminals created before session-id tracking fall back to initial cwd matching
- *   until they are associated with a session in this window.
- * - Terminals for archived/removed sessions are hidden/closed using their tracked
- *   session id association while keeping the active terminal protected.
+ * - Terminals are shown/hidden based on their initial cwd matching the active path.
+ * - Terminals for an archived/removed session are closed only when no other
+ *   live session still owns the same cwd (terminals are reused across sessions
+ *   at the same worktree).
  */
 export class SessionsTerminalContribution extends Disposable implements IWorkbenchContribution {
 
 	static readonly ID = 'workbench.contrib.sessionsTerminal';
 
 	private _activeKey: string | undefined;
-	private _activeSessionId: string | undefined;
-	private readonly _sessionTerminals = new Map<string, Set<number>>();
-	private readonly _standaloneTerminalIds = new Set<number>();
-	/** In-flight terminal work for drafts, retained only until each operation settles. */
-	private readonly _pendingTerminalOperations = new Map<string, IPendingTerminalOperation>();
 
 	/**
 	 * Session ids already processed as archived. The archive cleanup runs only
@@ -104,7 +92,6 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 
 	constructor(
 		@ISessionsManagementService private readonly _sessionsManagementService: ISessionsManagementService,
-		@ISessionsService private readonly _sessionsService: ISessionsService,
 		@ISessionsProvidersService private readonly _sessionsProvidersService: ISessionsProvidersService,
 		@ITerminalService private readonly _terminalService: ITerminalService,
 		@IAgentHostTerminalService private readonly _agentHostTerminalService: IAgentHostTerminalService,
@@ -126,7 +113,7 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 		}
 
 		const profileOverride = derived(reader => {
-			const session = this._sessionsService.activeSession.read(reader);
+			const session = this._sessionsManagementService.activeSession.read(reader);
 			if (!session || session.providerId === LOCAL_AGENT_HOST_PROVIDER_ID) {
 				return; // no need to override local default profiles with the local AH
 			}
@@ -153,7 +140,7 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 		// so that "New Terminal" uses it automatically.
 		// This is a little hacky but I don't see any better approach.
 		this._register(autorun(reader => {
-			const session = this._sessionsService.activeSession.read(reader);
+			const session = this._sessionsManagementService.activeSession.read(reader);
 			if (session?.loading.read(reader)) {
 				this._agentHostTerminalService.setDefaultCwd(undefined);
 				return;
@@ -174,33 +161,12 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 
 		// React to active session changes — use worktree/repo for background sessions, home dir otherwise
 		this._register(autorun(reader => {
-			const session = this._sessionsService.activeSession.read(reader);
+			const session = this._sessionsManagementService.activeSession.read(reader);
 			if (session?.loading.read(reader)) {
 				this._activeKey = undefined;
-				this._activeSessionId = undefined;
 				return;
 			}
 			this._onActiveSessionChanged(session);
-		}));
-
-		// Repeated New Session actions replace one draft with another. Transfer
-		// the old draft's terminals when both drafts use the same cwd and backend.
-		this._register(this._sessionsManagementService.onDidReplaceNewDraftSession(({ from, to }) => {
-			this._onDidReplaceNewDraftSession(from, to);
-		}));
-
-		// When a session is replaced (untitled → committed graduation), transfer
-		// tracked terminals from the old session id to the new one so they are
-		// not orphaned and closed by the removal cleanup.
-		this._register(this._sessionsManagementService.onDidReplaceSession(({ from, to }) => {
-			this._transferTerminals(from.sessionId, to.sessionId);
-		}));
-
-		// Clean up tracked terminal ids when terminals are externally disposed
-		// (e.g. user closes a terminal tab) so the map doesn't hold stale entries.
-		this._register(this._terminalService.onDidDisposeInstance(instance => {
-			this._removeTerminalFromTrackedSessions(instance.instanceId);
-			this._standaloneTerminalIds.delete(instance.instanceId);
 		}));
 
 		// Hide restored terminals from a previous window session that don't
@@ -225,15 +191,17 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 			}
 		}));
 
-		// Clean up terminals for archived/removed sessions using their tracked
-		// session-to-terminal associations.
+		// Clean up terminals for archived/removed sessions, but only when no other
+		// live session still owns that cwd. Terminals are reused across sessions
+		// at the same cwd, so a plain cwd match would affect a terminal still in
+		// use (e.g. the committed session from `onDidReplaceSession`).
 		//
 		// Archive vs remove differ in how aggressive the cleanup is:
 		// - Archiving is reversible and terminals can be reused by
-		//   the same session, so we only HIDE the terminal (the pty survives and can
-		//   be shown again on unarchive or reuse). See `_hideTerminalsForSession`.
+		//   other sessions, so we only HIDE the terminal (the pty survives and can
+		//   be shown again on unarchive or reuse). See `_hideTerminalsForPath`.
 		// - Removal is an explicit, destructive user action, so we KILL the
-		//   terminal. See `_closeTerminalsForSession`.
+		//   terminal. See `_closeTerminalsForPath`.
 		//
 		// The archive cleanup runs only on the not-archived → archived transition.
 		// The provider keeps archived sessions cached and re-emits them in
@@ -244,8 +212,10 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 		// Both paths are asynchronous and can land while the user is working in a
 		// just-opened terminal at this cwd (e.g. removal also covers untitled →
 		// committed graduation via `onDidReplaceSession`, which surfaces the
-		// skeleton in `removed`). The focused (active) terminal is therefore never
-		// touched on either path. See #313510, #318645.
+		// skeleton in `removed` while the committed session inherits the same cwd
+		// but may not have resolved its workspace yet). The focused (active)
+		// terminal is therefore never touched on either path. See #313510, #318645.
+		// TODO: tag terminals by sessionId (1:1) instead of guarding by cwd here.
 
 		this._register(this._sessionsManagementService.onDidChangeSessions(e => {
 			// Only act on the not-archived → archived transition; ignore re-emits
@@ -275,62 +245,52 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 			if (e.removed.length === 0 && justArchived.length === 0) {
 				return;
 			}
-			this._logService.trace(`[SessionsTerminal] onDidChangeSessions cleanup (removed: ${e.removed.length}, justArchived: ${justArchived.length}, trackedSessions: ${this._sessionTerminals.size}, activeKey: ${this._activeKey ?? '<none>'})`);
+			const removedIds = new Set(e.removed.map(s => s.sessionId));
+			const liveCwdKeys = new Set<string>();
+			for (const session of this._sessionsManagementService.getSessions()) {
+				if (removedIds.has(session.sessionId) || session.isArchived.get()) {
+					continue;
+				}
+				const info = getSessionTerminalInfo(session);
+				if (info) {
+					liveCwdKeys.add(info.cwd.fsPath.toLowerCase());
+				}
+			}
+			this._logService.info(`[SessionsTerminal] onDidChangeSessions cleanup (removed: ${e.removed.length}, justArchived: ${justArchived.length}, liveCwdKeys: [${[...liveCwdKeys].join(', ')}], activeKey: ${this._activeKey ?? '<none>'})`);
 			for (const session of e.removed) {
-				void this._closeTerminalsForSession(session.sessionId, `session removed (${session.sessionId})`).finally(() => this._sessionTerminals.delete(session.sessionId));
+				const info = getSessionTerminalInfo(session);
+				if (info && !liveCwdKeys.has(info.cwd.fsPath.toLowerCase())) {
+					this._logService.info(`[SessionsTerminal] Closing terminals for ${info.cwd.fsPath} (session ${session.sessionId} removed; no live session owns this cwd)`);
+					void this._closeTerminalsForPath(info.cwd.fsPath, `session removed (${session.sessionId})`);
+				}
 			}
 			for (const session of justArchived) {
-				void this._hideTerminalsForSession(session.sessionId, `session archived (${session.sessionId})`);
+				const info = getSessionTerminalInfo(session);
+				if (info && !liveCwdKeys.has(info.cwd.fsPath.toLowerCase())) {
+					this._logService.info(`[SessionsTerminal] Hiding terminals for ${info.cwd.fsPath} (session ${session.sessionId} archived; no live session owns this cwd)`);
+					void this._hideTerminalsForPath(info.cwd.fsPath, `session archived (${session.sessionId})`);
+				}
 			}
 		}));
 	}
 
 	/**
-	 * Ensures a terminal exists for the given cwd. When a session is provided,
-	 * tracked terminals for that session id are preferred; otherwise the method
-	 * falls back to matching untracked terminals by initial cwd for backward
-	 * compatibility before creating a new terminal. Sets newly created terminals
-	 * as active and optionally focuses them.
+	 * Ensures a terminal exists for the given cwd by scanning all terminal
+	 * instances for a matching initial cwd. If none is found, creates a new
+	 * one. Sets it as active and optionally focuses it.
 	 *
 	 * When {@link session} is provided and the session is backed by an agent
 	 * host, the terminal is created on the agent host instead of locally.
 	 */
 	async ensureTerminal(cwd: URI, focus: boolean, session?: ISession): Promise<ITerminalInstance[]> {
-		if (!session) {
-			return this._ensureTerminal(cwd, focus, session);
-		}
-
-		this._beginTerminalOperation(session.sessionId);
-		try {
-			return await this._ensureTerminal(cwd, focus, session);
-		} finally {
-			this._endTerminalOperation(session.sessionId);
-		}
-	}
-
-	private async _ensureTerminal(cwd: URI, focus: boolean, session?: ISession): Promise<ITerminalInstance[]> {
-		if (session && this._pendingTerminalOperations.get(session.sessionId)?.replaced) {
-			return [];
-		}
-
 		const key = cwd.fsPath.toLowerCase();
-		let existing = session ? this._getTrackedTerminalsForSession(session.sessionId) : [];
-		if (existing.length === 0) {
-			existing = await this._findTerminalsForKey(key, { excludeTracked: !!session });
-			if (session && this._pendingTerminalOperations.get(session.sessionId)?.replaced) {
-				return [];
-			}
-		}
+		let existing = await this._findTerminalsForKey(key);
 
 		if (existing.length === 0) {
 			try {
 				const instance = await this._createTerminalForSession(cwd, session);
 				const createdInstance = this._getAvailableTerminal(instance, `activate created terminal for ${cwd.fsPath}`);
 				if (!createdInstance) {
-					return [];
-				}
-				if (session && this._pendingTerminalOperations.get(session.sessionId)?.replaced) {
-					await this._terminalService.safeDisposeTerminal(createdInstance);
 					return [];
 				}
 				existing = [createdInstance];
@@ -340,10 +300,6 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 				this._logService.trace(`[SessionsTerminal] Cannot create terminal for ${cwd.fsPath}: ${e}`);
 				return [];
 			}
-		}
-
-		if (session) {
-			this._trackTerminalsForSession(session.sessionId, existing);
 		}
 
 		if (focus) {
@@ -388,42 +344,33 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 			return;
 		}
 
-		this._beginTerminalOperation(session.sessionId);
-		try {
-			const info = getSessionTerminalInfo(session);
-			const targetPath = info?.cwd ?? await this._pathService.userHome();
-			const targetKey = targetPath.fsPath.toLowerCase();
-			if (this._activeKey === targetKey && this._activeSessionId === session.sessionId) {
-				return;
-			}
-			this._activeKey = targetKey;
-			this._activeSessionId = session.sessionId;
-
-			const instances = await this._ensureTerminal(targetPath, false, session);
-
-			// If the active session or key changed while we were awaiting, a newer
-			// call has taken over — skip the visibility update to avoid flicker.
-			if (this._activeKey !== targetKey || this._activeSessionId !== session.sessionId) {
-				return;
-			}
-			await this._updateTerminalVisibility(session, targetKey, instances.map(instance => instance.instanceId));
-		} finally {
-			this._endTerminalOperation(session.sessionId);
+		const info = getSessionTerminalInfo(session);
+		const targetPath = info?.cwd ?? await this._pathService.userHome();
+		const targetKey = targetPath.fsPath.toLowerCase();
+		if (this._activeKey === targetKey) {
+			return;
 		}
+		this._activeKey = targetKey;
+
+		const instances = await this.ensureTerminal(targetPath, false, info?.agentHostCwd ? session : undefined);
+
+		// If the active key changed while we were awaiting, a newer call has
+		// taken over — skip the visibility update to avoid flicker.
+		if (this._activeKey !== targetKey) {
+			return;
+		}
+		await this._updateTerminalVisibility(targetKey, instances.map(instance => instance.instanceId));
 	}
 
 	/**
-	 * Finds all terminal instances whose initial cwd (lower-cased) matches
+	 * Finds the first terminal instance whose initial cwd (lower-cased) matches
 	 * the given key.
 	 */
-	private async _findTerminalsForKey(key: string, options?: { excludeTracked?: boolean }): Promise<ITerminalInstance[]> {
+	private async _findTerminalsForKey(key: string): Promise<ITerminalInstance[]> {
 		const result: ITerminalInstance[] = [];
 		for (const instance of this._terminalService.instances) {
 			// Skip hidden tool terminals — managed by the chat tool lifecycle
 			if (instance.shellLaunchConfig.hideFromUser) {
-				continue;
-			}
-			if (options?.excludeTracked && (this._isTerminalTracked(instance.instanceId) || this._standaloneTerminalIds.has(instance.instanceId))) {
 				continue;
 			}
 			try {
@@ -438,134 +385,6 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 		return result;
 	}
 
-	private _trackTerminalsForSession(sessionId: string, instances: readonly ITerminalInstance[]): void {
-		if (instances.length === 0) {
-			return;
-		}
-		let terminalIds = this._sessionTerminals.get(sessionId);
-		if (!terminalIds) {
-			terminalIds = new Set<number>();
-			this._sessionTerminals.set(sessionId, terminalIds);
-		}
-		for (const instance of instances) {
-			terminalIds.add(instance.instanceId);
-		}
-	}
-
-	private _beginTerminalOperation(sessionId: string): void {
-		const operation = this._pendingTerminalOperations.get(sessionId);
-		if (operation) {
-			operation.count++;
-			return;
-		}
-		this._pendingTerminalOperations.set(sessionId, { count: 1, replaced: false });
-	}
-
-	private _endTerminalOperation(sessionId: string): void {
-		const operation = this._pendingTerminalOperations.get(sessionId);
-		if (!operation) {
-			return;
-		}
-		operation.count--;
-		if (operation.count > 0) {
-			return;
-		}
-		this._pendingTerminalOperations.delete(sessionId);
-	}
-
-	private _onDidReplaceNewDraftSession(from: ISession, to: ISession): void {
-		const pendingOperation = this._pendingTerminalOperations.get(from.sessionId);
-		if (pendingOperation) {
-			pendingOperation.replaced = true;
-		}
-
-		const fromCwd = getSessionTerminalInfo(from)?.cwd.fsPath.toLowerCase();
-		const toCwd = getSessionTerminalInfo(to)?.cwd.fsPath.toLowerCase();
-		const fromAgentHostAddress = this._getSessionAgentHostAddress(from);
-		const toAgentHostAddress = this._getSessionAgentHostAddress(to);
-		if (fromCwd === toCwd && fromAgentHostAddress === toAgentHostAddress) {
-			this._transferTerminals(from.sessionId, to.sessionId);
-		} else {
-			this._rehomeTerminals(from.sessionId);
-		}
-	}
-
-	private _rehomeTerminals(sessionId: string): void {
-		const terminals = this._getTrackedTerminalsForSession(sessionId);
-		for (const terminal of terminals) {
-			this._standaloneTerminalIds.add(terminal.instanceId);
-		}
-		if (terminals.length > 0) {
-			this._logService.trace(`[SessionsTerminal] Rehomed ${terminals.length} terminal(s) from session ${sessionId}`);
-		}
-		this._sessionTerminals.delete(sessionId);
-	}
-
-	private _transferTerminals(fromSessionId: string, toSessionId: string): void {
-		const terminalIds = this._sessionTerminals.get(fromSessionId);
-		if (terminalIds && terminalIds.size > 0) {
-			let targetIds = this._sessionTerminals.get(toSessionId);
-			if (!targetIds) {
-				targetIds = new Set<number>();
-				this._sessionTerminals.set(toSessionId, targetIds);
-			}
-			for (const id of terminalIds) {
-				targetIds.add(id);
-			}
-			this._logService.trace(`[SessionsTerminal] Transferred ${terminalIds.size} terminal(s) from session ${fromSessionId} to ${toSessionId}`);
-		}
-		this._sessionTerminals.delete(fromSessionId);
-	}
-
-	private _getTrackedTerminalsForSession(sessionId: string): ITerminalInstance[] {
-		const terminalIds = this._sessionTerminals.get(sessionId);
-		if (!terminalIds) {
-			return [];
-		}
-
-		const result: ITerminalInstance[] = [];
-		for (const instanceId of [...terminalIds]) {
-			const instance = this._terminalService.getInstanceFromId(instanceId);
-			if (!instance || instance.isDisposed || instance.shellLaunchConfig.hideFromUser) {
-				terminalIds.delete(instanceId);
-				continue;
-			}
-			result.push(instance);
-		}
-
-		if (terminalIds.size === 0) {
-			this._sessionTerminals.delete(sessionId);
-		}
-
-		return result;
-	}
-
-	private _isTerminalTracked(instanceId: number): boolean {
-		for (const [sessionId, terminalIds] of this._sessionTerminals) {
-			if (terminalIds.has(instanceId)) {
-				const instance = this._terminalService.getInstanceFromId(instanceId);
-				if (!instance || instance.isDisposed) {
-					terminalIds.delete(instanceId);
-					if (terminalIds.size === 0) {
-						this._sessionTerminals.delete(sessionId);
-					}
-					continue;
-				}
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private _removeTerminalFromTrackedSessions(instanceId: number): void {
-		for (const [sessionId, terminalIds] of this._sessionTerminals) {
-			terminalIds.delete(instanceId);
-			if (terminalIds.size === 0) {
-				this._sessionTerminals.delete(sessionId);
-			}
-		}
-	}
-
 	private _getAvailableTerminal(instance: ITerminalInstance, action: string): ITerminalInstance | undefined {
 		const currentInstance = this._terminalService.getInstanceFromId(instance.instanceId);
 		if (!currentInstance || currentInstance.isDisposed) {
@@ -576,41 +395,32 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 	}
 
 	/**
-	 * Shows background terminals that belong to the active session and hides
-	 * foreground terminals that belong to other sessions. When the active
-	 * session has no tracked terminals yet, falls back to initial cwd matching
-	 * for compatibility with restored terminals from previous sessions.
+	 * Shows background terminals whose initial cwd matches the active key and
+	 * hides foreground terminals whose initial cwd does not match.
 	 */
-	private async _updateTerminalVisibility(activeSession: ISession, activeKey: string, forceForegroundTerminalIds: number[]): Promise<void> {
+	private async _updateTerminalVisibility(activeKey: string, forceForegroundTerminalIds: number[]): Promise<void> {
 		const toShow: ITerminalInstance[] = [];
 		const toHide: ITerminalInstance[] = [];
-		const trackedTerminalIds = new Set(this._getTrackedTerminalsForSession(activeSession.sessionId).map(instance => instance.instanceId));
 
 		for (const instance of [...this._terminalService.instances]) {
 			// Skip hidden tool terminals — managed by the chat tool lifecycle
-			if (instance.shellLaunchConfig.hideFromUser || this._standaloneTerminalIds.has(instance.instanceId)) {
+			if (instance.shellLaunchConfig.hideFromUser) {
 				continue;
 			}
 			let cwd: string | undefined;
-			const currentInstance = this._getAvailableTerminal(instance, 'update terminal visibility');
+			try {
+				cwd = (await instance.getInitialCwd()).toLowerCase();
+			} catch {
+				continue;
+			}
+			const currentInstance = this._getAvailableTerminal(instance, `update visibility for ${cwd}`);
 			if (!currentInstance) {
 				continue;
 			}
 
 			const isForeground = this._terminalService.foregroundInstances.includes(currentInstance);
 			const isForceVisible = forceForegroundTerminalIds.includes(currentInstance.instanceId);
-			let belongsToActiveSession = trackedTerminalIds.has(currentInstance.instanceId);
-			if (!belongsToActiveSession && !this._isTerminalTracked(currentInstance.instanceId)) {
-				// Untracked terminal (e.g. restored from a previous window) — fall
-				// back to cwd matching so it is shown alongside the session's tracked
-				// terminals rather than incorrectly hidden.
-				try {
-					cwd = (await currentInstance.getInitialCwd()).toLowerCase();
-				} catch {
-					continue;
-				}
-				belongsToActiveSession = cwd === activeKey;
-			}
+			const belongsToActiveSession = cwd === activeKey;
 			if ((belongsToActiveSession || isForceVisible) && !isForeground) {
 				toShow.push(currentInstance);
 			} else if (!belongsToActiveSession && !isForceVisible && isForeground) {
@@ -637,9 +447,6 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 		let mostRecent: ITerminalInstance | undefined;
 		let mostRecentTimestamp = -1;
 		for (const instance of foreground) {
-			if (this._standaloneTerminalIds.has(instance.instanceId)) {
-				continue;
-			}
 			const cmdDetection = instance.capabilities.get(TerminalCapability.CommandDetection);
 			const lastCmd = cmdDetection?.commands.at(-1);
 			if (lastCmd && lastCmd.timestamp > mostRecentTimestamp) {
@@ -653,39 +460,56 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 	}
 
 	/**
-	 * Disposes (kills) terminals associated with the given session id. Used
+	 * Disposes (kills) terminals whose initial cwd matches the given path. Used
 	 * when a session is removed: removal is an explicit user action, so the pty
 	 * is torn down.
 	 *
 	 * Never disposes the terminal the user is currently working in. Removal also
 	 * covers session *graduation* (untitled → committed via `onDidReplaceSession`,
-	 * which surfaces the skeleton in `removed`): the focused (active) instance is
-	 * therefore always protected.
+	 * which surfaces the skeleton in `removed`): the committed session inherits
+	 * the same cwd but its workspace may not be resolved yet, so a plain cwd sweep
+	 * would kill the focused terminal the user just used for the first turn. The
+	 * focused (active) instance is therefore always protected.
 	 *
 	 * {@link reason} is logged for each killed terminal so unexpected disposals in
 	 * the agents window can be diagnosed from the logs. See #313510, #318645.
 	 */
-	private async _closeTerminalsForSession(sessionId: string, reason: string): Promise<void> {
+	private async _closeTerminalsForPath(fsPath: string, reason: string): Promise<void> {
+		const key = fsPath.toLowerCase();
 		const protectedInstanceId = this._terminalService.activeInstance?.instanceId;
-		for (const instance of this._getTrackedTerminalsForSession(sessionId)) {
-			if (protectedInstanceId !== undefined && instance.instanceId === protectedInstanceId) {
-				this._logService.info(`[SessionsTerminal] Skipping active terminal ${instance.instanceId} for session ${sessionId} (user is working in it)`);
+		for (const instance of [...this._terminalService.instances]) {
+			// Skip hidden tool terminals (e.g. run_in_terminal) — those are
+			// managed by the chat tool lifecycle, not the session terminal
+			// contribution.
+			if (instance.shellLaunchConfig.hideFromUser) {
 				continue;
 			}
-			const availableInstance = this._getAvailableTerminal(instance, `close removed session terminal for session ${sessionId}`);
-			if (!availableInstance) {
-				continue;
+			try {
+				const cwd = (await instance.getInitialCwd()).toLowerCase();
+				if (cwd !== key) {
+					continue;
+				}
+				if (protectedInstanceId !== undefined && instance.instanceId === protectedInstanceId) {
+					this._logService.info(`[SessionsTerminal] Skipping active terminal ${instance.instanceId} for ${fsPath} (user is working in it)`);
+					continue;
+				}
+				const availableInstance = this._getAvailableTerminal(instance, `close removed session terminal for ${fsPath}`);
+				if (!availableInstance) {
+					continue;
+				}
+				this._logService.info(`[SessionsTerminal] Killing terminal ${availableInstance.instanceId} (cwd: ${fsPath}, reason: ${reason})`);
+				await this._terminalService.safeDisposeTerminal(availableInstance);
+			} catch {
+				// ignore
 			}
-			this._logService.info(`[SessionsTerminal] Killing terminal ${availableInstance.instanceId} (session: ${sessionId}, reason: ${reason})`);
-			await this._terminalService.safeDisposeTerminal(availableInstance);
-			this._removeTerminalFromTrackedSessions(availableInstance.instanceId);
 		}
 	}
 
 	/**
-	 * Hides (moves to background) terminals associated with the given session id
-	 * without disposing them. Used when a session is archived ("Mark as Done"):
-	 * archiving is reversible and the pty must survive so it can be shown again.
+	 * Hides (moves to background) terminals whose initial cwd matches the given
+	 * path without disposing them. Used when a session is archived ("Mark as
+	 * Done"): archiving is reversible and terminals are reused across sessions
+	 * at the same cwd, so the pty must survive so it can be shown again.
 	 *
 	 * Archiving is asynchronous and can land while the user is working in a
 	 * just-opened terminal at this cwd, so the focused (active) instance is
@@ -695,26 +519,39 @@ export class SessionsTerminalContribution extends Disposable implements IWorkben
 	 * changes in the agents window can be diagnosed from the logs. See #313510,
 	 * #318645.
 	 */
-	private async _hideTerminalsForSession(sessionId: string, reason: string): Promise<void> {
+	private async _hideTerminalsForPath(fsPath: string, reason: string): Promise<void> {
+		const key = fsPath.toLowerCase();
 		const protectedInstanceId = this._terminalService.activeInstance?.instanceId;
-		for (const instance of this._getTrackedTerminalsForSession(sessionId)) {
-			if (protectedInstanceId !== undefined && instance.instanceId === protectedInstanceId) {
-				this._logService.info(`[SessionsTerminal] Skipping active terminal ${instance.instanceId} for session ${sessionId} (user is working in it)`);
+		for (const instance of [...this._terminalService.instances]) {
+			// Skip hidden tool terminals (e.g. run_in_terminal) — those are
+			// managed by the chat tool lifecycle, not the session terminal
+			// contribution.
+			if (instance.shellLaunchConfig.hideFromUser) {
 				continue;
 			}
-			const availableInstance = this._getAvailableTerminal(instance, `hide archived terminal for session ${sessionId}`);
-			if (!availableInstance) {
-				continue;
+			try {
+				const cwd = (await instance.getInitialCwd()).toLowerCase();
+				if (cwd !== key) {
+					continue;
+				}
+				if (protectedInstanceId !== undefined && instance.instanceId === protectedInstanceId) {
+					this._logService.info(`[SessionsTerminal] Skipping active terminal ${instance.instanceId} for ${fsPath} (user is working in it)`);
+					continue;
+				}
+				const availableInstance = this._getAvailableTerminal(instance, `hide archived terminal for ${fsPath}`);
+				if (!availableInstance) {
+					continue;
+				}
+				this._logService.info(`[SessionsTerminal] Hiding terminal ${availableInstance.instanceId} (cwd: ${fsPath}, reason: ${reason})`);
+				this._terminalService.moveToBackground(availableInstance);
+			} catch {
+				// ignore
 			}
-			this._logService.info(`[SessionsTerminal] Hiding terminal ${availableInstance.instanceId} (session: ${sessionId}, reason: ${reason})`);
-			this._terminalService.moveToBackground(availableInstance);
 		}
 	}
 
 	async dumpTracking(): Promise<void> {
 		console.log(`[SessionsTerminal] Active key: ${this._activeKey ?? '<none>'}`);
-		console.log(`[SessionsTerminal] Session terminals: ${JSON.stringify([...this._sessionTerminals.entries()].map(([sessionId, terminalIds]) => [sessionId, [...terminalIds]]))}`);
-		console.log(`[SessionsTerminal] Standalone terminals: ${JSON.stringify([...this._standaloneTerminalIds])}`);
 		console.log('[SessionsTerminal] === All Terminals ===');
 		for (const instance of this._terminalService.instances) {
 			let cwd = '<unknown>';
@@ -795,13 +632,13 @@ class OpenSessionInTerminalAction extends Action2 {
 		}
 
 		const contribution = getWorkbenchContribution<SessionsTerminalContribution>(SessionsTerminalContribution.ID);
-		const sessionsService = _accessor.get(ISessionsService);
+		const sessionsManagementService = _accessor.get(ISessionsManagementService);
 		const pathService = _accessor.get(IPathService);
 
-		const activeSession = sessionsService.activeSession.get();
+		const activeSession = sessionsManagementService.activeSession.get();
 		const info = getSessionTerminalInfo(activeSession);
 		const cwd = info?.cwd ?? await pathService.userHome();
-		await contribution.ensureTerminal(cwd, true, activeSession);
+		await contribution.ensureTerminal(cwd, true, info?.agentHostCwd ? activeSession : undefined);
 		viewsService.openView(TERMINAL_VIEW_ID);
 	}
 }

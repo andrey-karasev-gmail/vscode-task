@@ -569,7 +569,7 @@ class InstructionIndexFile implements IInstructionIndexFile {
 
 	get agents(): Set<string> {
 		if (this.agentNames === undefined) {
-			this.agentNames = new Set(this.getValuesInIndexFile('agents', 'agent', 'name'));
+			this.agentNames = new Set(this.getValuesInIndexFile('agents', 'agent', 'file'));
 		}
 		return this.agentNames;
 	}

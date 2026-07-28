@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
+import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
 import { constObservable, IObservable, ISettableObservable, observableValue, transaction } from '../../../../base/common/observable.js';
@@ -29,12 +29,6 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { hash } from '../../../../base/common/hash.js';
 import { isString } from '../../../../base/common/types.js';
 import { isTarget } from './promptSyntax/languageProviders/promptFileAttributes.js';
-import { equals as arraysEqual } from '../../../../base/common/arrays.js';
-import { isEqual as isURLEquals } from '../../../../base/common/resources.js';
-import { equals as objectEquals } from '../../../../base/common/objects.js';
-import { Delayer } from '../../../../base/common/async.js';
-import { isCancellationError } from '../../../../base/common/errors.js';
-
 
 export const IChatModeService = createDecorator<IChatModeService>('chatModeService');
 export interface IChatModeService {
@@ -86,9 +80,6 @@ class ChatModes extends Disposable implements IChatModes {
 	/** Tracks the most recent refresh of custom prompt modes. */
 	private _pendingRefresh: Promise<void> = Promise.resolve();
 
-	private _refreshCancellationSource: CancellationTokenSource | undefined;
-	private readonly _refreshThrottler = this._register(new Delayer<void>(100));
-
 	constructor(
 		private readonly sessionResource: URI,
 		@IChatAgentService private readonly chatAgentService: IChatAgentService,
@@ -108,11 +99,11 @@ class ChatModes extends Disposable implements IChatModes {
 		// Load cached modes from storage first
 		this.loadCachedModes();
 
-		this._pendingRefresh = this.triggerRefresh();
+		this._pendingRefresh = this.refreshCustomPromptModes(true);
 		// When the harness service is the source, also react to its change events for our session type.
 		this._register(this.customizationHarnessService.onDidChangeCustomAgents(e => {
 			if (e.sessionType === sessionType) {
-				this._pendingRefresh = this.triggerRefresh();
+				this._pendingRefresh = this.refreshCustomPromptModes(true);
 			}
 		}));
 		this._register(this.storageService.onWillSaveState(() => this.saveCachedModes()));
@@ -178,7 +169,6 @@ class ChatModes extends Disposable implements IChatModes {
 					}
 					const uri = URI.revive(cachedMode.uri);
 					const customChatMode: ICustomAgent = {
-						id: cachedMode.id,
 						uri,
 						name: cachedMode.name,
 						description: cachedMode.description,
@@ -214,42 +204,13 @@ class ChatModes extends Disposable implements IChatModes {
 		}
 	}
 
-	private triggerRefresh(): Promise<void> {
-		this._refreshCancellationSource?.cancel();
-		this._refreshCancellationSource?.dispose();
-		const refreshCancellationSource = this._refreshCancellationSource = new CancellationTokenSource();
-		return this._refreshThrottler.trigger(async () => {
-			try {
-				await this.refreshCustomPromptModes(refreshCancellationSource.token);
-			} finally {
-				if (this._refreshCancellationSource === refreshCancellationSource) {
-					this._refreshCancellationSource = undefined;
-				}
-				refreshCancellationSource.dispose();
-			}
-		});
-	}
-
-	override dispose(): void {
-		this._refreshCancellationSource?.cancel();
-		this._refreshCancellationSource?.dispose();
-		this._refreshCancellationSource = undefined;
-		super.dispose();
-	}
-
-	private async refreshCustomPromptModes(token: CancellationToken): Promise<void> {
-		let hasChanges = false;
+	private async refreshCustomPromptModes(fireChangeEvent?: boolean): Promise<void> {
 		try {
-			if (token.isCancellationRequested) {
-				return;
-			}
-			const customModes = await this.customizationHarnessService.getCustomAgents(this.sessionResource, token);
-			if (token.isCancellationRequested) {
-				return;
-			}
+			const customModes = await this.customizationHarnessService.getCustomAgents(this.sessionResource, CancellationToken.None);
 
 			// Create a new set of mode instances, reusing existing ones where possible
 			const seenUris = new Set<string>();
+
 			for (const customMode of customModes) {
 				if (!customMode.visibility.userInvocable || !customMode.enabled) {
 					continue;
@@ -261,14 +222,11 @@ class ChatModes extends Disposable implements IChatModes {
 				let modeInstance = this._customModeInstances.get(uriString);
 				if (modeInstance) {
 					// Update existing instance with new data
-					if (modeInstance.updateData(customMode)) {
-						hasChanges = true;
-					}
+					modeInstance.updateData(customMode);
 				} else {
 					// Create new instance
 					modeInstance = new CustomChatMode(customMode);
 					this._customModeInstances.set(uriString, modeInstance);
-					hasChanges = true;
 				}
 			}
 
@@ -276,21 +234,16 @@ class ChatModes extends Disposable implements IChatModes {
 			for (const [uriString] of this._customModeInstances.entries()) {
 				if (!seenUris.has(uriString)) {
 					this._customModeInstances.delete(uriString);
-					hasChanges = true;
 				}
 			}
 
 			this.hasCustomModes.set(this._customModeInstances.size > 0);
 		} catch (error) {
-			if (isCancellationError(error)) {
-				return;
-			}
 			this.logService.error(error, 'Failed to load custom agents');
 			this._customModeInstances.clear();
 			this.hasCustomModes.set(false);
-			hasChanges = true;
 		}
-		if (hasChanges) {
+		if (fireChangeEvent) {
 			this._onDidChange.fire();
 		}
 	}
@@ -423,21 +376,6 @@ export interface IChatModeInstructions {
 	readonly metadata?: Record<string, boolean | string | number>;
 }
 
-export namespace IChatModeInstructions {
-	export function isEquals(a: IChatModeInstructions | undefined, b: IChatModeInstructions | undefined): boolean {
-		if (a === b) {
-			return true;
-		}
-		if (!a || !b) {
-			return false;
-		}
-		return a.content === b.content &&
-			objectEquals(a.toolReferences, b.toolReferences) &&
-			objectEquals(a.metadata, b.metadata);
-	}
-
-}
-
 function isCachedChatModeData(data: unknown): data is IChatModeData {
 	if (typeof data !== 'object' || data === null) {
 		return false;
@@ -566,37 +504,22 @@ export class CustomChatMode implements IChatMode {
 	/**
 	 * Updates the underlying data and triggers observable changes
 	 */
-	updateData(newData: ICustomAgent): boolean {
-		let hasChanges = false;
-
+	updateData(newData: ICustomAgent): void {
 		transaction(tx => {
-			const update = <T>(observable: ISettableObservable<T | undefined>, newValue: T | undefined, equals: (a: T | undefined, b: T | undefined) => boolean = (a, b) => a === b) => {
-				if (!equals(observable.get(), newValue)) {
-					observable.set(newValue, tx);
-					hasChanges = true;
-				}
-			};
-			update(this._nameObservable, newData.name);
-			update(this._descriptionObservable, newData.description);
-			update(this._customToolsObservable, newData.tools, arraysEqual);
-			update(this._modelObservable, newData.model, arraysEqual);
-			update(this._argumentHintObservable, newData.argumentHint);
-			update(this._modeInstructions, newData.agentInstructions, IChatModeInstructions.isEquals);
-			update(this._uriObservable, newData.uri, isURLEquals);
-			update(this._handoffsObservable, newData.handOffs, objectEquals);
-			update(this._targetObservable, newData.target);
-			update(this._visibilityObservable, newData.visibility, objectEquals);
-			update(this._agentsObservable, newData.agents, arraysEqual);
-			if (!IAgentSource.isEquals(this._source, newData.source)) {
-				this._source = newData.source;
-				hasChanges = true;
-			}
-			if (!arraysEqual(this._sessionTypes, newData.sessionTypes)) {
-				this._sessionTypes = newData.sessionTypes;
-				hasChanges = true;
-			}
+			this._nameObservable.set(newData.name, tx);
+			this._descriptionObservable.set(newData.description, tx);
+			this._customToolsObservable.set(newData.tools, tx);
+			this._modelObservable.set(newData.model, tx);
+			this._argumentHintObservable.set(newData.argumentHint, tx);
+			this._handoffsObservable.set(newData.handOffs, tx);
+			this._targetObservable.set(newData.target, tx);
+			this._visibilityObservable.set(newData.visibility, tx);
+			this._agentsObservable.set(newData.agents, tx);
+			this._modeInstructions.set(newData.agentInstructions, tx);
+			this._uriObservable.set(newData.uri, tx);
+			this._source = newData.source;
+			this._sessionTypes = newData.sessionTypes;
 		});
-		return hasChanges;
 	}
 
 	toJSON(): IChatModeData {
@@ -622,7 +545,7 @@ export class CustomChatMode implements IChatMode {
 
 type IChatModeSourceData =
 	| { readonly storage: PromptsStorage.extension; readonly extensionId: string; type?: PromptFileSource.ExtensionContribution | PromptFileSource.ExtensionAPI }
-	| { readonly storage: PromptsStorage.local | PromptsStorage.user | PromptsStorage.builtIn }
+	| { readonly storage: PromptsStorage.local | PromptsStorage.user }
 	| { readonly storage: PromptsStorage.plugin; readonly pluginUri: URI };
 
 function isChatModeSourceData(value: unknown): value is IChatModeSourceData {
@@ -636,7 +559,7 @@ function isChatModeSourceData(value: unknown): value is IChatModeSourceData {
 	if (data.storage === PromptsStorage.plugin) {
 		return isUriComponents(data.pluginUri);
 	}
-	return data.storage === PromptsStorage.local || data.storage === PromptsStorage.user || data.storage === PromptsStorage.builtIn;
+	return data.storage === PromptsStorage.local || data.storage === PromptsStorage.user;
 }
 
 function serializeChatModeSource(source: IAgentSource | undefined): IChatModeSourceData | undefined {

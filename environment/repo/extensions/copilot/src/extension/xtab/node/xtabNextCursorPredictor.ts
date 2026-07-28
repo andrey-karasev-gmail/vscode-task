@@ -3,7 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { Raw } from '@vscode/prompt-tsx';
 import { RequestType } from '@vscode/copilot-api';
 import { ChatFetchResponseType, ChatLocation } from '../../../platform/chat/common/commonTypes';
 import { ConfigKey, IConfigurationService } from '../../../platform/configuration/common/configurationService';
@@ -12,6 +11,7 @@ import { ChatEndpoint } from '../../../platform/endpoint/node/chatEndpoint';
 import { NextCursorLinePrediction } from '../../../platform/inlineEdits/common/dataTypes/nextCursorLinePrediction';
 import * as xtabPromptOptions from '../../../platform/inlineEdits/common/dataTypes/xtabPromptOptions';
 import { DEFAULT_CURSOR_PREDICTION_LINT_OPTIONS, parseLintOptionString } from '../../../platform/inlineEdits/common/dataTypes/xtabPromptOptions';
+import { StatelessNextEditTelemetryBuilder } from '../../../platform/inlineEdits/common/statelessNextEditProvider';
 import { ILanguageDiagnosticsService } from '../../../platform/languages/common/languageDiagnosticsService';
 import { ILogger } from '../../../platform/log/common/logService';
 import { OptionalChatRequestParams } from '../../../platform/networking/common/fetch';
@@ -28,7 +28,6 @@ import { OffsetRange } from '../../../util/vs/editor/common/core/ranges/offsetRa
 import { IInstantiationService } from '../../../util/vs/platform/instantiation/common/instantiation';
 import { LintErrors } from '../common/lintErrors';
 import { constructTaggedFile, getUserPrompt, PromptPieces } from '../common/promptCrafting';
-import type { RequestTracingContext } from './xtabProvider';
 import { constructMessages } from './xtabUtils';
 
 export type CursorJumpPrediction =
@@ -36,14 +35,6 @@ export type CursorJumpPrediction =
 	| { readonly kind: 'differentFile'; readonly filePath: string; readonly lineNumber: number };
 
 const DEFAULT_CURSOR_JUMP_MODEL_NAME = 'copilot-suggestions-himalia-001';
-
-/**
- * System prompt used for the cursor-jump (next-cursor-line) prediction model.
- * Kept as an exported constant so that training-data generation can mirror it
- * verbatim — drift between this string and the datagen prompt would corrupt
- * the training distribution.
- */
-export const NEXT_CURSOR_PREDICTION_SYSTEM_MESSAGE = `Your task is to predict the line number where the developer is most likely to make their next edit. If you jump in the current file, just output the line number. If you want to jump to another file, output the filepath (relative to workspace root), colon, then line number. If you don't think anywhere is a good next line jump target, just output the current line number of the cursor. Make sure to output no explanation, reasoning, extra spaces, etc.`;
 
 export class XtabNextCursorPredictor {
 
@@ -92,15 +83,11 @@ export class XtabNextCursorPredictor {
 	}
 
 
-	/**
-	 * Build the chat messages and `keptRange` for the cursor-prediction prompt
-	 * without making any network call. Extracted from {@link predictNextCursorPosition}
-	 * so that test/datagen tooling can capture the exact production prompt
-	 * (and the kept-line range used to validate the assistant's response)
-	 * without spinning up a mock endpoint.
-	 */
-	public buildCursorPredictionPrompt(promptPieces: PromptPieces): Result<{ messages: Raw.ChatMessage[]; keptRange: OffsetRange }, Error> {
-		const systemMessage = NEXT_CURSOR_PREDICTION_SYSTEM_MESSAGE;
+	public async predictNextCursorPosition(promptPieces: PromptPieces, parentTracer: ILogger, telemetryBuilder: StatelessNextEditTelemetryBuilder | undefined, cancellationToken: CancellationToken): Promise<Result<CursorJumpPrediction, Error>> {
+
+		const tracer = parentTracer.createSubLogger('predictNextCursorPosition');
+
+		const systemMessage = `Your task is to predict the line number where the developer is most likely to make their next edit. If you jump in the current file, just output the line number. If you want to jump to another file, output the filepath (relative to workspace root), colon, then line number. If you don't think anywhere is a good next line jump target, just output the current line number of the cursor. Make sure to output no explanation, reasoning, extra spaces, etc.`;
 
 		const maxTokens = this.configService.getExperimentBasedConfig(ConfigKey.Advanced.InlineEditsNextCursorPredictionCurrentFileMaxTokens, this.expService);
 
@@ -126,6 +113,7 @@ export class XtabNextCursorPredictor {
 		);
 
 		if (currentFileContentR.isError()) {
+			tracer.trace(`Failed to construct tagged file: ${currentFileContentR.err}`);
 			return Result.fromString(currentFileContentR.err);
 		}
 
@@ -175,26 +163,10 @@ export class XtabNextCursorPredictor {
 			userMsg: userMessage
 		});
 
-		return Result.ok({ messages, keptRange: clippedTaggedCurrentDoc.keptRange });
-	}
-
-
-	public async predictNextCursorPosition(promptPieces: PromptPieces, tracing: RequestTracingContext, cancellationToken: CancellationToken): Promise<Result<CursorJumpPrediction, Error>> {
-
-		const tracer = tracing.tracer.createSubLogger('predictNextCursorPosition');
-
-		const promptR = this.buildCursorPredictionPrompt(promptPieces);
-		if (promptR.isError()) {
-			tracer.trace(`Failed to construct tagged file: ${promptR.err.message}`);
-			return Result.fromString(promptR.err.message);
-		}
-		const { messages, keptRange } = promptR.val;
-
-		tracing.telemetry.setCursorJumpPrompt(messages);
-		tracing.logContext.setCursorJumpPrompt(messages, keptRange);
+		telemetryBuilder?.setCursorJumpPrompt(messages);
 
 		const modelName = this.determineModelName();
-		tracing.telemetry.setCursorJumpModelName(modelName);
+		telemetryBuilder?.setCursorJumpModelName(modelName);
 
 		const resolvedEndpoint = await this.resolveEndpoint(modelName, tracer);
 		if (!resolvedEndpoint) {
@@ -236,9 +208,9 @@ export class XtabNextCursorPredictor {
 		}
 
 		try {
-			tracing.telemetry.setCursorJumpResponse(response.value);
+			telemetryBuilder?.setCursorJumpResponse(response.value);
 			const trimmed = response.value.trim();
-			return this.parseResponse(trimmed, keptRange);
+			return this.parseResponse(trimmed, clippedTaggedCurrentDoc.keptRange);
 		} catch (err: unknown) {
 			tracer.trace(`Failed to parse predicted line number from response '${response.value}': ${err}`);
 			return Result.fromString(`failedToParseLine:"${response.value}". Error ${ErrorUtils.fromUnknown(err).message}`);

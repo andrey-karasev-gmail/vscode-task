@@ -28,7 +28,7 @@ export type { InstructionsCollectionEvent, InstructionsCollectionDebugInfo } fro
 export { newInstructionsCollectionEvent, newInstructionsCollectionDebugInfo } from './service/promptsService.js';
 import { AGENT_DEBUG_LOG_FILE_LOGGING_ENABLED_SETTING, TROUBLESHOOT_SKILL_PATH } from './promptTypes.js';
 import { OffsetRange } from '../../../../../editor/common/core/ranges/offsetRange.js';
-import { ChatModeKind } from '../constants.js';
+import { ChatConfiguration, ChatModeKind, GeneralPurposeAgentName } from '../constants.js';
 import { UserSelectedTools } from '../participants/chatAgents.js';
 import { hash } from '../../../../../base/common/hash.js';
 import { IAgentPlugin, IAgentPluginService } from '../plugins/agentPluginService.js';
@@ -349,8 +349,7 @@ export class ComputeAutomaticInstructions {
 
 		const remoteEnv = await this._remoteAgentService.getEnvironment();
 		const remoteOS = remoteEnv?.os;
-		const isRemote = this._remoteAgentService.getConnection() !== null;
-		const filePath = (uri: URI) => getFilePath(uri, remoteOS, isRemote);
+		const filePath = (uri: URI) => getFilePath(uri, remoteOS);
 
 		const entries: string[] = [];
 		if (fileReadTool) {
@@ -509,6 +508,8 @@ export class ComputeAutomaticInstructions {
 			}
 		}
 		if (runSubagentTool) {
+			const generalPurposeAgentEnabled = !!this._configurationService.getValue<boolean>(ChatConfiguration.GeneralPurposeAgentEnabled);
+
 			const canUseAgent = (() => {
 				if (!this._enabledSubagents || this._enabledSubagents.includes('*')) {
 					return (agent: ICustomAgent) => agent.visibility.agentInvocable && matchesSessionType(agent.sessionTypes, currentSessionType);
@@ -519,11 +520,19 @@ export class ComputeAutomaticInstructions {
 			})();
 			const agents = (await this._promptsService.getCustomAgents(token)).filter(a => a.enabled);
 
-			if (agents.length > 0) {
+			if (generalPurposeAgentEnabled || agents.length > 0) {
 				entries.push('<agents>');
 				entries.push('Here is a list of agents that can be used when running a subagent.');
 				entries.push('Each agent has optionally a description with the agent\'s purpose and expertise. When asked to run a subagent, choose the most appropriate agent from this list.');
 				entries.push(`Use the ${runSubagentTool.variable} tool with the agent name to run the subagent.`);
+
+				if (generalPurposeAgentEnabled) {
+					// Built-in General Purpose agent, always available when experiment is on
+					entries.push('<agent>');
+					entries.push(`<name>${GeneralPurposeAgentName}</name>`);
+					entries.push(`<description>Full-capability agent for complex multi-step tasks requiring high-quality reasoning. Has access to the same tools and capabilities as the current agent and inherits the parent agent's model and system prompt. Use for tasks that don't fit a more specialized agent.</description>`);
+					entries.push('</agent>');
+				}
 
 				for (const agent of agents) {
 					if (canUseAgent(agent)) {
@@ -623,14 +632,7 @@ export class ComputeAutomaticInstructions {
 }
 
 
-export function getFilePath(uri: URI, remoteOS: OperatingSystem | undefined, isRemote = false): string {
-	// When connected to a remote, local file:// URIs must be represented using
-	// the vscode-local scheme so the remote extension host can read them via the
-	// local file bridge. This works for WSL, SSH, and dev containers without
-	// any cache migration.
-	if (isRemote && uri.scheme === Schemas.file) {
-		return uri.with({ scheme: 'vscode-local' }).toString();
-	}
+export function getFilePath(uri: URI, remoteOS: OperatingSystem | undefined): string {
 	if (uri.scheme === Schemas.file || uri.scheme === Schemas.vscodeRemote) {
 		const fsPath = uri.fsPath;
 		// uri.fsPath uses the local OS's path separators, but the path
@@ -646,3 +648,4 @@ export function getFilePath(uri: URI, remoteOS: OperatingSystem | undefined, isR
 	}
 	return uri.toString();
 }
+

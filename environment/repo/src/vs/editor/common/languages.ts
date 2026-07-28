@@ -404,6 +404,7 @@ export namespace CompletionItemKinds {
 	byKind.set(CompletionItemKind.Value, Codicon.symbolValue);
 	byKind.set(CompletionItemKind.Enum, Codicon.symbolEnum);
 	byKind.set(CompletionItemKind.Constant, Codicon.symbolConstant);
+	byKind.set(CompletionItemKind.Enum, Codicon.symbolEnum);
 	byKind.set(CompletionItemKind.EnumMember, Codicon.symbolEnumMember);
 	byKind.set(CompletionItemKind.Keyword, Codicon.symbolKeyword);
 	byKind.set(CompletionItemKind.Snippet, Codicon.symbolSnippet);
@@ -1138,7 +1139,6 @@ export type LifetimeSummary = {
 	editKind: string | undefined;
 	longDistanceHintVisible?: boolean;
 	longDistanceHintDistance?: number;
-	isForAnotherDocument?: boolean;
 };
 
 export interface CodeAction {

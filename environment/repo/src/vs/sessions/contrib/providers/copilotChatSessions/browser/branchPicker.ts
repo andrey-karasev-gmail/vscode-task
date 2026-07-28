@@ -3,102 +3,62 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { Disposable, toDisposable } from '../../../../../base/common/lifecycle.js';
-import { autorun, IObservable } from '../../../../../base/common/observable.js';
+import * as dom from '../../../../../base/browser/dom.js';
+import { Gesture, EventType as TouchEventType } from '../../../../../base/browser/touch.js';
+import { Codicon } from '../../../../../base/common/codicons.js';
+import { Disposable, DisposableStore } from '../../../../../base/common/lifecycle.js';
+import { autorun } from '../../../../../base/common/observable.js';
 import { localize } from '../../../../../nls.js';
-import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
-import { IContextKey, IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
-import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+import { IActionWidgetService } from '../../../../../platform/actionWidget/browser/actionWidget.js';
+import { ActionListItemKind, IActionListDelegate, IActionListItem } from '../../../../../platform/actionWidget/browser/actionList.js';
 import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
-import { markOnboardingTarget } from '../../../../../workbench/contrib/onboarding/browser/spotlight/onboardingTarget.js';
+import { renderIcon } from '../../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { reportNewChatPickerClosed } from '../../../chat/browser/newChatPickerTelemetry.js';
-import { BranchPicker as SharedBranchPicker } from '../../../chat/browser/branchPicker.js';
-import { SessionIsolationPickerVisibleContext } from '../../../../common/contextkeys.js';
-import { IActiveSession } from '../../../../services/sessions/common/sessionsManagement.js';
+import { ISessionsManagementService } from '../../../../services/sessions/common/sessionsManagement.js';
 import { ISessionsProvidersService } from '../../../../services/sessions/browser/sessionsProvidersService.js';
 import { CopilotChatSessionsProvider, ICopilotChatSession } from './copilotChatSessionsProvider.js';
 
+const FILTER_THRESHOLD = 10;
+
+interface IBranchItem {
+	readonly name: string;
+}
+
 /**
- * Copilot-specific adapter that drives the shared BranchPicker with
- * session state, including the optional isolation checkbox.
+ * A widget for selecting a git branch.
+ * Reads branch list and selected branch from the active session,
+ * which is the source of truth for branch state.
  */
 export class BranchPicker extends Disposable {
-	private readonly _picker: SharedBranchPicker;
-	private readonly _visibleKey: IContextKey<boolean>;
-	private _hasGitRepo = false;
-	private _isolationOptionEnabled: boolean;
-	private _rendered = false; // Guards context key until DOM exists (#323361)
+
+	private readonly _renderDisposables = this._register(new DisposableStore());
+	private _slotElement: HTMLElement | undefined;
+	private _triggerElement: HTMLElement | undefined;
 
 	constructor(
-		private readonly _session: IObservable<IActiveSession | undefined>,
-		@IConfigurationService private readonly _configurationService: IConfigurationService,
-		@IContextKeyService contextKeyService: IContextKeyService,
+		@IActionWidgetService private readonly actionWidgetService: IActionWidgetService,
+		@ISessionsManagementService private readonly sessionsManagementService: ISessionsManagementService,
 		@ISessionsProvidersService private readonly sessionsProvidersService: ISessionsProvidersService,
 		@ITelemetryService private readonly telemetryService: ITelemetryService,
-		@IInstantiationService instantiationService: IInstantiationService,
 	) {
 		super();
 
-		this._visibleKey = SessionIsolationPickerVisibleContext.bindTo(contextKeyService);
-		this._register(toDisposable(() => this._visibleKey.reset()));
-		this._isolationOptionEnabled = this._configurationService.getValue<boolean>('github.copilot.chat.cli.isolationOption.enabled') !== false;
-
-		this._register(this._configurationService.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration('github.copilot.chat.cli.isolationOption.enabled')) {
-				this._isolationOptionEnabled = this._configurationService.getValue<boolean>('github.copilot.chat.cli.isolationOption.enabled') !== false;
-				if (!this._isolationOptionEnabled) {
-					this._setModeOnSession('worktree');
-				}
-				this._update();
-			}
-		}));
-
-		this._picker = this._register(instantiationService.createInstance(SharedBranchPicker, {
-			user: 'branchPicker',
-			onSelectBranch: branch => {
-				const session = this._getSession();
-				const selectedBranch = session?.branch.get();
-				reportNewChatPickerClosed(this.telemetryService, {
-					id: 'NewChatBranchPicker',
-					name: 'NewChatBranchPicker',
-					optionIdBefore: selectedBranch,
-					optionIdAfter: branch,
-					optionLabelBefore: selectedBranch,
-					optionLabelAfter: branch,
-					isPII: true,
-				});
-				session?.setBranch(branch);
-			},
-			isolation: {
-				label: localize('isolationMode.worktree', "New Worktree"),
-				ariaLabel: localize('isolationPicker.checkboxAriaLabel', "Worktree isolation"),
-				onToggle: checked => this._applyIsolationToggle(checked),
-				markTarget: element => markOnboardingTarget(element, 'sessions.newSession.isolation'),
-			},
-		}));
-
 		this._register(autorun(reader => {
-			const session = this._session.read(reader);
+			const session = this.sessionsManagementService.activeSession.read(reader);
 			const provider = session ? this.sessionsProvidersService.getProvider(session.providerId) : undefined;
 			const providerSession = provider instanceof CopilotChatSessionsProvider ? provider.getSession(session!.sessionId) : undefined;
 			if (providerSession) {
-				const isLoading = session?.loading.read(reader);
-				const gitRepo = providerSession.gitRepository;
-				const repoState = gitRepo?.state?.read?.(reader);
-				const hasHeadCommit = repoState ? !!repoState.HEAD?.commit : true;
-				this._hasGitRepo = !isLoading && !!gitRepo && hasHeadCommit;
+				providerSession.loading.read(reader);
 				providerSession.branches.read(reader);
 				providerSession.branch.read(reader);
 				providerSession.isolationMode.read(reader);
-			} else {
-				this._hasGitRepo = false;
 			}
-			this._update();
+			this._updateTriggerLabel();
 		}));
 	}
 
 	private _getSession(): ICopilotChatSession | undefined {
-		const session = this._session.get();
+		const session = this.sessionsManagementService.activeSession.get();
 		if (!session) {
 			return undefined;
 		}
@@ -106,61 +66,107 @@ export class BranchPicker extends Disposable {
 		return provider instanceof CopilotChatSessionsProvider ? provider.getSession(session.sessionId) : undefined;
 	}
 
-	private _getIsolationMode(): 'worktree' | 'workspace' {
-		return this._getSession()?.isolationMode.get() ?? 'worktree';
-	}
-
-	private _setModeOnSession(mode: 'worktree' | 'workspace'): void {
-		this._getSession()?.setIsolationMode(mode);
-	}
-
-	private _applyIsolationToggle(checked: boolean): void {
-		const before = this._getIsolationMode();
-		const after: 'worktree' | 'workspace' = checked ? 'worktree' : 'workspace';
-		reportNewChatPickerClosed(this.telemetryService, {
-			id: 'NewChatIsolationPicker',
-			name: 'NewChatIsolationPicker',
-			optionIdBefore: before,
-			optionIdAfter: after,
-			optionLabelBefore: undefined,
-			optionLabelAfter: undefined,
-			isPII: false,
-		});
-		this._setModeOnSession(after);
-	}
-
 	render(container: HTMLElement): void {
-		this._rendered = true;
-		this._picker.render(container);
-		this._update();
+		this._renderDisposables.clear();
+
+		const slot = dom.append(container, dom.$('.sessions-chat-picker-slot'));
+		this._slotElement = slot;
+		this._renderDisposables.add({ dispose: () => slot.remove() });
+
+		const trigger = dom.append(slot, dom.$('a.action-label'));
+		trigger.tabIndex = 0;
+		trigger.role = 'button';
+		this._triggerElement = trigger;
+		this._updateTriggerLabel();
+
+		this._renderDisposables.add(Gesture.addTarget(trigger));
+		for (const eventType of [dom.EventType.CLICK, TouchEventType.Tap]) {
+			this._renderDisposables.add(dom.addDisposableListener(trigger, eventType, (e) => {
+				dom.EventHelper.stop(e, true);
+				this.showPicker();
+			}));
+		}
+
+		this._renderDisposables.add(dom.addDisposableListener(trigger, dom.EventType.KEY_DOWN, (e) => {
+			if (e.key === 'Enter' || e.key === ' ') {
+				dom.EventHelper.stop(e, true);
+				this.showPicker();
+			}
+		}));
 	}
 
 	showPicker(): void {
-		this._picker.showPicker();
-	}
-
-	private _update(): void {
 		const session = this._getSession();
 		const branches = session?.branches.get() ?? [];
+		if (!this._triggerElement || this.actionWidgetService.isVisible || branches.length === 0 || session?.isolationMode.get() === 'workspace') {
+			return;
+		}
+
 		const selectedBranch = session?.branch.get();
-		const isLoading = session?.loading.get() ?? false;
-		const isWorkspace = session?.isolationMode.get() === 'workspace';
+		const items: IActionListItem<IBranchItem>[] = branches.map(branch => ({
+			kind: ActionListItemKind.Action,
+			label: branch,
+			group: { title: '', icon: Codicon.gitBranch },
+			item: { name: branch, checked: branch === selectedBranch || undefined },
+		}));
 
-		const isolationState: 'enabled' | 'disabled' | 'hidden' =
-			!this._isolationOptionEnabled ? 'hidden' :
-				this._hasGitRepo ? 'enabled' : 'disabled';
-
-		this._picker.update({
-			label: selectedBranch ?? localize('branchPicker.select', "Branch"),
-			branches: branches.map(branch => ({ name: branch, selected: branch === selectedBranch })),
-			status: isLoading ? 'loading' : branches.length > 0 ? 'ready' : 'empty',
-			canOpen: !isLoading && !isWorkspace && branches.length > 0,
-			isolation: {
-				checked: this._getIsolationMode() === 'worktree',
-				state: isolationState,
-				disabledReason: !this._hasGitRepo ? localize('isolationPicker.noGitRepo', "Git repository required for worktree isolation") : undefined,
+		const triggerElement = this._triggerElement;
+		const delegate: IActionListDelegate<IBranchItem> = {
+			onSelect: (item) => {
+				this.actionWidgetService.hide();
+				reportNewChatPickerClosed(this.telemetryService, {
+					id: 'NewChatBranchPicker',
+					name: 'NewChatBranchPicker',
+					optionIdBefore: selectedBranch,
+					optionIdAfter: item.name,
+					optionLabelBefore: selectedBranch,
+					optionLabelAfter: item.name,
+					isPII: true,
+				});
+				session?.setBranch(item.name);
 			},
-		});
-		this._visibleKey.set(this._rendered && this._hasGitRepo && this._isolationOptionEnabled);
+			onHide: () => { triggerElement.focus(); },
+		};
+
+		const totalActions = items.filter(i => i.kind === ActionListItemKind.Action).length;
+
+		this.actionWidgetService.show<IBranchItem>(
+			'branchPicker',
+			false,
+			items,
+			delegate,
+			this._triggerElement,
+			undefined,
+			[],
+			{
+				getAriaLabel: (item) => item.label ?? '',
+				getWidgetAriaLabel: () => localize('branchPicker.ariaLabel', "Branch Picker"),
+			},
+			totalActions > FILTER_THRESHOLD ? { showFilter: true, filterPlaceholder: localize('branchPicker.filter', "Filter branches...") } : undefined,
+		);
+	}
+
+	private _updateTriggerLabel(): void {
+		if (!this._triggerElement) {
+			return;
+		}
+		dom.clearNode(this._triggerElement);
+
+		const session = this._getSession();
+		const branches = session?.branches.get() ?? [];
+		const isLoading = session?.loading.get() ?? false;
+		const isDisabled = session?.isolationMode.get() === 'workspace' || branches.length === 0;
+		const label = session?.branch.get() ?? localize('branchPicker.select', "Branch");
+
+		dom.append(this._triggerElement, renderIcon(Codicon.gitBranch));
+		const labelSpan = dom.append(this._triggerElement, dom.$('span.sessions-chat-dropdown-label'));
+		labelSpan.textContent = label;
+		dom.append(this._triggerElement, renderIcon(Codicon.chevronDown));
+
+		this._triggerElement.ariaLabel = localize('branchPicker.triggerAriaLabel', "Pick Branch, {0}", label);
+
+		this._slotElement?.classList.toggle('disabled', isLoading || isDisabled);
+		this._triggerElement.setAttribute('aria-disabled', String(isLoading || isDisabled));
+		this._triggerElement.tabIndex = (isLoading || isDisabled) ? -1 : 0;
 	}
 }

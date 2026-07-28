@@ -5,7 +5,7 @@
 
 import * as vscode from 'vscode';
 import { TypeScriptServiceConfiguration } from '../configuration/configuration';
-import { getTsNativeExtension } from '../commands/useTsgo';
+import { tsNativeExtensionId } from '../commands/useTsgo';
 import { readUnifiedConfig, unifiedConfigSection } from '../utils/configuration';
 import { setImmediate } from '../utils/async';
 import { Disposable } from '../utils/dispose';
@@ -141,7 +141,7 @@ export class TypeScriptVersionManager extends Disposable {
 	}
 
 	private getNativePreviewPickItem(): QuickPickItem | undefined {
-		const nativePreviewExtension = getTsNativeExtension();
+		const nativePreviewExtension = vscode.extensions.getExtension(tsNativeExtensionId);
 		if (!nativePreviewExtension) {
 			return undefined;
 		}

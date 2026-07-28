@@ -72,7 +72,7 @@ export class StaticGitHubAuthenticationService extends BaseAuthenticationService
 
 	setCopilotToken(token: CopilotToken): void {
 		this._tokenStore.copilotToken = token;
-		this.fireCopilotTokenChange('setCopilotToken');
+		this.fireAuthenticationChange('setCopilotToken');
 	}
 
 

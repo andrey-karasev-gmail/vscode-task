@@ -6,6 +6,7 @@
 import { mkdirSync } from 'fs';
 // The 'node:module' specifier is unresolvable by the Electron renderer
 // ESM loader (used by the unit test harness), so use the bare form.
+// eslint-disable-next-line local/code-import-patterns
 import { createRequire } from 'module';
 // eslint-disable-next-line local/code-import-patterns
 import type { DatabaseSync, StatementSync } from 'node:sqlite';

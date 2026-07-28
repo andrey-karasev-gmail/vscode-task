@@ -112,7 +112,7 @@ export class NodeJSFileWatcherLibrary extends Disposable {
 				return;
 			}
 
-			await thenRegisterOrDispose(this.doWatch(stat.isDirectory()), this._store);
+			this._register(await this.doWatch(stat.isDirectory()));
 		} catch (error) {
 			if (error.code !== 'ENOENT') {
 				this.error(error);

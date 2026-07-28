@@ -132,23 +132,17 @@ export class LocalAgentsSessionsController extends Disposable implements IChatSe
 	}
 
 	private async tryUpdateLiveSessionItem(model: IChatModel): Promise<void> {
-		const updated = this.toChatSessionItem(await chatModelToChatDetail(model));
-		if (!updated) {
-			// The session no longer qualifies as a list item (e.g. it has no requests
-			// yet, or its requests were removed). Drop any stale item we were showing.
-			if (this._items.has(model.sessionResource)) {
-				this._items.delete(model.sessionResource);
-				this._onDidChangeChatSessionItems.fire({ removed: [model.sessionResource] });
-			}
+		const existing = this._items.get(model.sessionResource);
+		if (!existing) {
 			return;
 		}
 
-		const existing = this._items.get(updated.resource);
-		if (existing?.isEqual(updated)) {
+		const updated = new LocalChatSessionItem(await chatModelToChatDetail(model), model);
+		if (existing.isEqual(updated)) {
 			return;
 		}
 
-		this._items.set(updated.resource, updated);
+		this._items.set(existing.resource, updated);
 		this._onDidChangeChatSessionItems.fire({ addedOrUpdated: [updated] });
 	}
 

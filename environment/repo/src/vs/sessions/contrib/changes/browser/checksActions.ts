@@ -13,30 +13,14 @@ import { ILogService } from '../../../../platform/log/common/log.js';
 import { bindContextKey } from '../../../../platform/observable/common/platformObservableUtils.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../../workbench/common/contributions.js';
 import { IsSessionsWindowContext } from '../../../../workbench/common/contextkeys.js';
-import { IChatWidget, IChatWidgetService } from '../../../../workbench/contrib/chat/browser/chat.js';
+import { IChatWidgetService } from '../../../../workbench/contrib/chat/browser/chat.js';
 import { ChatContextKeys } from '../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
 import { CHAT_CATEGORY } from '../../../../workbench/contrib/chat/browser/actions/chatActions.js';
 import { IGitHubService } from '../../github/browser/githubService.js';
-import { GitHubPullRequestCIModel } from '../../github/browser/models/githubPullRequestCIModel.js';
 import { GitHubCheckConclusion, GitHubCheckStatus, IGitHubCICheck } from '../../github/common/types.js';
-import { ISessionsService } from '../../../services/sessions/browser/sessionsService.js';
+import { ISessionsManagementService } from '../../../services/sessions/common/sessionsManagement.js';
+
 export const hasActiveSessionFailedCIChecks = new RawContextKey<boolean>('sessions.hasActiveSessionFailedCIChecks', false);
-
-/**
- * True when the user has already requested a CI fix for the active session's
- * current PR head commit. Used to hide the "Fix Checks" action until a new
- * commit lands on the PR.
- */
-export const activeSessionCIFixRequested = new RawContextKey<boolean>('sessions.activeSessionCIFixRequested', false);
-
-/** Command that sends the `fix-ci` prompt for the active session's failed checks. */
-export const FIX_CI_CHECKS_COMMAND_ID = 'sessions.action.fixCIChecks';
-
-/** Command that opens the Changes view and reveals (expands + focuses) the CI checks section. */
-export const REVEAL_CI_CHECKS_COMMAND_ID = 'sessions.action.revealCIChecks';
-
-/** Slash command that invokes the built-in `fix-ci` skill. */
-const FIX_CI_QUERY = '/fix-ci';
 
 // --- Shared CI check utilities ------------------------------------------------
 
@@ -81,12 +65,7 @@ export function getFailedChecks(checks: readonly IGitHubCICheck[]): readonly IGi
 	return checks.filter(check => getCheckGroup(check) === CICheckGroup.Failed);
 }
 
-/** Builds the GitHub pull request URL for a CI model's coordinates. */
-export function getPullRequestUrl(coords: { owner: string; repo: string; prNumber: number }): string {
-	return `https://github.com/${coords.owner}/${coords.repo}/pull/${coords.prNumber}`;
-}
-
-export function buildFixChecksPrompt(failedChecks: ReadonlyArray<{ check: IGitHubCICheck; annotations: string }>, prUrl?: string): string {
+export function buildFixChecksPrompt(failedChecks: ReadonlyArray<{ check: IGitHubCICheck; annotations: string }>): string {
 	const sections = failedChecks.map(({ check, annotations }) => {
 		const parts = [
 			`Check: ${check.name}`,
@@ -102,57 +81,15 @@ export function buildFixChecksPrompt(failedChecks: ReadonlyArray<{ check: IGitHu
 		return parts.join('\n');
 	});
 
-	const lines = [FIX_CI_QUERY];
-	if (prUrl) {
-		lines.push(`Pull request: ${prUrl}`);
-	}
-	lines.push(
+	return [
+		'Please fix the failed CI checks for this session immediately.',
+		'Use the failed check information below, including annotations and check output, to identify the root causes and make the necessary code changes.',
+		'Focus on resolving these CI failures. Avoid unrelated changes unless they are required to fix the checks.',
+		'',
 		'Failed CI checks:',
 		'',
 		sections.join('\n\n---\n\n'),
-	);
-
-	return lines.join('\n');
-}
-
-/**
- * Builds the `fix-ci` prompt for a CI model's failing checks: fetches each
- * failed check's annotations and assembles the prompt text. Returns `undefined`
- * when there are no failing checks. Shared by the widget-based active-session
- * action and the blocked-sessions list's background fix.
- */
-export async function buildFixCIPrompt(ciModel: GitHubPullRequestCIModel): Promise<string | undefined> {
-	const checks = ciModel.checks.get();
-	const failedChecks = getFailedChecks(checks);
-	if (failedChecks.length === 0) {
-		return undefined;
-	}
-
-	const failedCheckDetails = await Promise.all(failedChecks.map(async check => {
-		const annotations = await ciModel.getCheckRunAnnotations(check.id);
-		return { check, annotations };
-	}));
-
-	return buildFixChecksPrompt(failedCheckDetails, getPullRequestUrl(ciModel));
-}
-
-/**
- * Submits the `fix-ci` prompt for a session's failing CI checks: builds the
- * prompt, sends it to the given chat widget, and marks the fix as requested so
- * the "Fix Checks" affordances hide until a new commit lands. Used by the
- * active-session action; the blocked-sessions list sends in the background via
- * {@link buildFixCIPrompt} instead.
- */
-export async function submitFixCIChecks(ciModel: GitHubPullRequestCIModel, chatWidget: IChatWidget): Promise<void> {
-	const prompt = await buildFixCIPrompt(ciModel);
-	if (!prompt) {
-		return;
-	}
-
-	const response = await chatWidget.acceptInput(prompt);
-	if (response) {
-		ciModel.markFixRequested();
-	}
+	].join('\n');
 }
 
 /**
@@ -177,20 +114,12 @@ class ActiveSessionFailedCIChecksContextContribution extends Disposable implemen
 			const checks = ciModel.checks.read(reader);
 			return getFailedChecks(checks).length > 0;
 		}));
-
-		this._register(bindContextKey(activeSessionCIFixRequested, contextKeyService, reader => {
-			const ciModel = gitHubService.activeSessionPullRequestCIObs.read(reader);
-			if (!ciModel) {
-				return false;
-			}
-			return ciModel.fixRequested.read(reader);
-		}));
 	}
 }
 
 class FixCIChecksAction extends Action2 {
 
-	static readonly ID = FIX_CI_CHECKS_COMMAND_ID;
+	static readonly ID = 'sessions.action.fixCIChecks';
 
 	constructor() {
 		super({
@@ -198,23 +127,23 @@ class FixCIChecksAction extends Action2 {
 			title: localize2('fixChecks', 'Fix Checks'),
 			icon: Codicon.lightbulbAutofix,
 			category: CHAT_CATEGORY,
-			precondition: ContextKeyExpr.and(ChatContextKeys.enabled, hasActiveSessionFailedCIChecks, activeSessionCIFixRequested.negate()),
+			precondition: ContextKeyExpr.and(ChatContextKeys.enabled, hasActiveSessionFailedCIChecks),
 			menu: [{
 				id: MenuId.AgentsChangesPrimaryActionSubMenu,
 				group: '5_checks',
 				order: 4,
-				when: ContextKeyExpr.and(IsSessionsWindowContext, hasActiveSessionFailedCIChecks, activeSessionCIFixRequested.negate()),
+				when: ContextKeyExpr.and(IsSessionsWindowContext, hasActiveSessionFailedCIChecks),
 			}],
 		});
 	}
 
 	override async run(accessor: ServicesAccessor): Promise<void> {
-		const sessionsService = accessor.get(ISessionsService);
+		const sessionManagementService = accessor.get(ISessionsManagementService);
 		const gitHubService = accessor.get(IGitHubService);
 		const chatWidgetService = accessor.get(IChatWidgetService);
 		const logService = accessor.get(ILogService);
 
-		const activeSession = sessionsService.activeSession.get();
+		const activeSession = sessionManagementService.activeSession.get();
 		if (!activeSession) {
 			return;
 		}
@@ -224,6 +153,18 @@ class FixCIChecksAction extends Action2 {
 			return;
 		}
 
+		const checks = ciModel.checks.get();
+		const failedChecks = getFailedChecks(checks);
+		if (failedChecks.length === 0) {
+			return;
+		}
+
+		const failedCheckDetails = await Promise.all(failedChecks.map(async check => {
+			const annotations = await ciModel.getCheckRunAnnotations(check.id);
+			return { check, annotations };
+		}));
+
+		const prompt = buildFixChecksPrompt(failedCheckDetails);
 		const sessionResource = activeSession.resource;
 		const chatWidget = chatWidgetService.getWidgetBySessionResource(sessionResource);
 		if (!chatWidget) {
@@ -231,7 +172,7 @@ class FixCIChecksAction extends Action2 {
 			return;
 		}
 
-		await submitFixCIChecks(ciModel, chatWidget);
+		await chatWidget.acceptInput(prompt, { noCommandDetection: true });
 	}
 }
 

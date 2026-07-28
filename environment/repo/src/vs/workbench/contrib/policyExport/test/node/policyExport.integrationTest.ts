@@ -16,8 +16,7 @@ import { stripComments } from '../../../../../base/common/jsonc.js';
 
 const exec = util.promisify(cp.exec);
 
-// skipped for https://github.com/microsoft/vscode/issues/327263
-suite.skip('PolicyExport Integration Tests', () => {
+suite('PolicyExport Integration Tests', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
 
 	test('exported policy data matches checked-in file', async function () {

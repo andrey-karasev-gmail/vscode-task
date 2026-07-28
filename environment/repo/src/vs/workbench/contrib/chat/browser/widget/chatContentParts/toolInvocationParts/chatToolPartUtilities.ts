@@ -11,25 +11,18 @@ export function isMcpToolInvocation(toolInvocation: IChatToolInvocation | IChatT
 	return toolInvocation.source?.type === 'mcp' || toolInvocation.toolId.toLowerCase().includes('mcp');
 }
 
-export function isAskQuestionsToolInvocation(toolInvocation: IChatToolInvocation | IChatToolInvocationSerialized): boolean {
-	return toolInvocation.toolId === 'copilot_askQuestions' || toolInvocation.toolId === 'vscode_askQuestions';
-}
-
 /**
  * Determines whether a tool invocation's progress text should shimmer.
+ * MCP tools shimmer; askQuestions defers to the caller's default; all others opt out.
  */
-export function shouldShimmerForTool(toolInvocation: IChatToolInvocation | IChatToolInvocationSerialized, content: string | IMarkdownString | undefined): boolean {
-	if (!isAskQuestionsToolInvocation(toolInvocation) || IChatToolInvocation.isComplete(toolInvocation)) {
+export function shouldShimmerForTool(toolInvocation: IChatToolInvocation | IChatToolInvocationSerialized): boolean {
+	if (isMcpToolInvocation(toolInvocation)) {
+		return !IChatToolInvocation.isComplete(toolInvocation);
+	}
+	if (toolInvocation.toolId === 'copilot_askQuestions' || toolInvocation.toolId === 'vscode_askQuestions') {
 		return false;
 	}
-
-	return getMarkdownValue(content) === getMarkdownValue(toolInvocation.invocationMessage);
-}
-
-function getMarkdownValue(content: string | IMarkdownString | undefined): string | undefined {
-	return (typeof content === 'string' ? content : content?.value)
-		?.replaceAll('&nbsp;', ' ')
-		.replace(/\\[\\`*_{}\[\]()#+\-!~]/g, escaped => escaped.slice(1));
+	return false;
 }
 
 /**

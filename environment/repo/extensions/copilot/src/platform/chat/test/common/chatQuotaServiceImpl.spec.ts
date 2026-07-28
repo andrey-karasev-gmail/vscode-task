@@ -21,7 +21,7 @@ function createMockAuthService(): IAuthenticationService {
 	return {
 		_serviceBrand: undefined,
 		copilotToken: undefined,
-		onDidCopilotTokenChange: new Emitter().event,
+		onDidAuthenticationChange: new Emitter().event,
 	} as unknown as IAuthenticationService;
 }
 
@@ -30,7 +30,7 @@ function createMockAuthServiceWithEmitter(opts?: { isFreeUser?: boolean }) {
 	const authService = {
 		_serviceBrand: undefined,
 		copilotToken: undefined as { isFreeUser: boolean; quotaInfo: ReturnType<typeof makeQuotaInfo> } | undefined,
-		onDidCopilotTokenChange: emitter.event,
+		onDidAuthenticationChange: emitter.event,
 	} as unknown as IAuthenticationService;
 	return {
 		authService, emitter, setToken: (quotaInfo: ReturnType<typeof makeQuotaInfo>) => {
@@ -92,10 +92,10 @@ describe('ChatQuotaService', () => {
 			expect(svc.getCreditsForTurn(TURN_A)).toBeCloseTo(50.45);
 		});
 
-		test('records zero nano-AIU values as zero credits', () => {
+		test('ignores zero nano-AIU values', () => {
 			const svc = create();
 			svc.setLastCopilotUsage(0, TURN_A);
-			expect(svc.getCreditsForTurn(TURN_A)).toBe(0);
+			expect(svc.getCreditsForTurn(TURN_A)).toBeUndefined();
 		});
 
 		test('ignores negative nano-AIU values', () => {

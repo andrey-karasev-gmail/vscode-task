@@ -5,7 +5,7 @@
 
 import assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
-import { ConfirmationOptionKind, ChatInputAnswerState, ChatInputAnswerValueKind, ChatInputQuestionKind, ToolCallStatus } from '../../common/state/protocol/state.js';
+import { ConfirmationOptionKind, SessionInputAnswerState, SessionInputAnswerValueKind, SessionInputQuestionKind, ToolCallStatus } from '../../common/state/protocol/state.js';
 import {
 	buildAskUserSessionInputQuestions,
 	buildExitPlanModeConfirmationState,
@@ -87,7 +87,7 @@ suite('claudeInteractiveTools', () => {
 
 			assert.deepStrictEqual(result, [{
 				id: 'pick',
-				kind: ChatInputQuestionKind.SingleSelect,
+				kind: SessionInputQuestionKind.SingleSelect,
 				title: 'pick',
 				message: 'Pick one',
 				options: [
@@ -111,9 +111,8 @@ suite('claudeInteractiveTools', () => {
 
 			const result = buildAskUserSessionInputQuestions(askInput);
 
-			const question = result[0];
-			assert.strictEqual(question.kind, ChatInputQuestionKind.MultiSelect);
-			assert.strictEqual(question.kind === ChatInputQuestionKind.MultiSelect ? question.allowFreeformInput : undefined, true);
+			assert.strictEqual(result[0].kind, SessionInputQuestionKind.MultiSelect);
+			assert.strictEqual(result[0].allowFreeformInput, true);
 		});
 
 		test('falls back to q-{idx} id when header is empty', () => {
@@ -145,19 +144,19 @@ suite('claudeInteractiveTools', () => {
 		test('flattens text, single-select with freeform, multi-select with freeform; drops skipped', () => {
 			const answers = flattenAskUserAnswers(askInput, {
 				name: {
-					state: ChatInputAnswerState.Submitted,
-					value: { kind: ChatInputAnswerValueKind.Text, value: 'Ada' },
+					state: SessionInputAnswerState.Submitted,
+					value: { kind: SessionInputAnswerValueKind.Text, value: 'Ada' },
 				},
 				one: {
-					state: ChatInputAnswerState.Submitted,
-					value: { kind: ChatInputAnswerValueKind.Selected, value: 'A', freeformValues: ['extra'] },
+					state: SessionInputAnswerState.Submitted,
+					value: { kind: SessionInputAnswerValueKind.Selected, value: 'A', freeformValues: ['extra'] },
 				},
 				many: {
-					state: ChatInputAnswerState.Submitted,
-					value: { kind: ChatInputAnswerValueKind.SelectedMany, value: ['X', 'Y'], freeformValues: ['Z'] },
+					state: SessionInputAnswerState.Submitted,
+					value: { kind: SessionInputAnswerValueKind.SelectedMany, value: ['X', 'Y'], freeformValues: ['Z'] },
 				},
 				skipped: {
-					state: ChatInputAnswerState.Skipped,
+					state: SessionInputAnswerState.Skipped,
 				},
 			});
 
@@ -170,7 +169,7 @@ suite('claudeInteractiveTools', () => {
 
 		test('returns empty object when every answer is skipped or missing', () => {
 			const answers = flattenAskUserAnswers(askInput, {
-				skipped: { state: ChatInputAnswerState.Skipped },
+				skipped: { state: SessionInputAnswerState.Skipped },
 			});
 
 			assert.deepStrictEqual(answers, {});
@@ -179,8 +178,8 @@ suite('claudeInteractiveTools', () => {
 		test('drops single-select answers with no value and no freeform', () => {
 			const answers = flattenAskUserAnswers(askInput, {
 				one: {
-					state: ChatInputAnswerState.Submitted,
-					value: { kind: ChatInputAnswerValueKind.Selected, value: '' },
+					state: SessionInputAnswerState.Submitted,
+					value: { kind: SessionInputAnswerValueKind.Selected, value: '' },
 				},
 			});
 
@@ -196,12 +195,12 @@ suite('claudeInteractiveTools', () => {
 			};
 			const answers = flattenAskUserAnswers(blankHeaderInput, {
 				'q-0': {
-					state: ChatInputAnswerState.Submitted,
-					value: { kind: ChatInputAnswerValueKind.Text, value: 'one' },
+					state: SessionInputAnswerState.Submitted,
+					value: { kind: SessionInputAnswerValueKind.Text, value: 'one' },
 				},
 				named: {
-					state: ChatInputAnswerState.Submitted,
-					value: { kind: ChatInputAnswerValueKind.Text, value: 'two' },
+					state: SessionInputAnswerState.Submitted,
+					value: { kind: SessionInputAnswerValueKind.Text, value: 'two' },
 				},
 			});
 

@@ -252,10 +252,11 @@ export function registerChatTitleActions() {
 				}
 			}
 			const request = chatModel?.getRequests().find(candidate => candidate.id === item.requestId);
+			const languageModelId = widget?.input.currentLanguageModel;
 
 			chatAccessibilityService.acceptRequest(item.sessionResource);
 			chatService.resendRequest(request!, {
-				...widget?.getSelectedModelRequestOptions(),
+				userSelectedModelId: languageModelId,
 				attempt: (request?.attempt ?? -1) + 1,
 				...widget?.getModeRequestOptions(),
 			});

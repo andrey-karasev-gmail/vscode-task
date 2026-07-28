@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import * as lsp from 'vscode-languageclient';
+import { BaseLanguageClient, LanguageClientOptions, NotebookDocumentSyncRegistrationType, Range, TextEdit } from 'vscode-languageclient';
 import { IMdParser } from '../markdownEngine';
 import { IDisposable } from '../util/dispose';
 import { looksLikeMarkdownPath, markdownFileExtensions, markdownLanguageIds } from '../util/file';
@@ -13,19 +13,15 @@ import { InMemoryDocument } from './inMemoryDocument';
 import * as proto from './protocol';
 import { VsCodeMdWorkspace } from './workspace';
 
-export type LanguageClientConstructor = (name: string, description: string, clientOptions: lsp.LanguageClientOptions) => lsp.BaseLanguageClient;
-
-function toLspRange(range: vscode.Range): lsp.Range {
-	return lsp.Range.create(range.start.line, range.start.character, range.end.line, range.end.character);
-}
+export type LanguageClientConstructor = (name: string, description: string, clientOptions: LanguageClientOptions) => BaseLanguageClient;
 
 export class MdLanguageClient implements IDisposable {
 
-	readonly #client: lsp.BaseLanguageClient;
+	readonly #client: BaseLanguageClient;
 	readonly #workspace: VsCodeMdWorkspace;
 
 	constructor(
-		client: lsp.BaseLanguageClient,
+		client: BaseLanguageClient,
 		workspace: VsCodeMdWorkspace,
 	) {
 		this.#client = client;
@@ -52,7 +48,7 @@ export class MdLanguageClient implements IDisposable {
 	prepareUpdatePastedLinks(doc: vscode.Uri, ranges: readonly vscode.Range[], token: vscode.CancellationToken) {
 		return this.#client.sendRequest(proto.prepareUpdatePastedLinks, {
 			uri: doc.toString(),
-			ranges: ranges.map(toLspRange),
+			ranges: ranges.map(range => Range.create(range.start.line, range.start.character, range.end.line, range.end.character)),
 		}, token);
 	}
 
@@ -60,7 +56,7 @@ export class MdLanguageClient implements IDisposable {
 		return this.#client.sendRequest(proto.getUpdatePastedLinksEdit, {
 			metadata,
 			pasteIntoDoc: pastingIntoDoc.toString(),
-			edits: edits.map(edit => lsp.TextEdit.replace(toLspRange(edit.range), edit.newText)),
+			edits: edits.map(edit => TextEdit.replace(edit.range, edit.newText)),
 		}, token);
 	}
 }
@@ -69,7 +65,7 @@ export async function startClient(factory: LanguageClientConstructor, parser: IM
 
 	const mdFileGlob = `**/*.{${markdownFileExtensions.join(',')}}`;
 
-	const clientOptions: lsp.LanguageClientOptions = {
+	const clientOptions: LanguageClientOptions = {
 		documentSelector: markdownLanguageIds,
 		synchronize: {
 			configurationSection: ['markdown'],
@@ -95,7 +91,7 @@ export async function startClient(factory: LanguageClientConstructor, parser: IM
 
 	client.registerProposedFeatures();
 
-	const notebookFeature = client.getFeature(lsp.NotebookDocumentSyncRegistrationType.method);
+	const notebookFeature = client.getFeature(NotebookDocumentSyncRegistrationType.method);
 	if (notebookFeature !== undefined) {
 		notebookFeature.register({
 			id: String(Date.now()),

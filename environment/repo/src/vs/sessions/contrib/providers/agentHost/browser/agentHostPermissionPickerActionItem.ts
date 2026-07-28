@@ -9,7 +9,6 @@ import { IActionWidgetService } from '../../../../../platform/actionWidget/brows
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
 import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
-import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { IOpenerService } from '../../../../../platform/opener/common/opener.js';
@@ -19,7 +18,7 @@ import { IChatInputPickerOptions } from '../../../../../workbench/contrib/chat/b
 import { PermissionPickerActionItem } from '../../../../../workbench/contrib/chat/browser/widget/input/permissionPickerActionItem.js';
 import { isAgentHostProvider } from '../../../../common/agentHostSessionsProvider.js';
 import { ISessionsProvidersService } from '../../../../services/sessions/browser/sessionsProvidersService.js';
-import { IActiveSession } from '../../../../services/sessions/common/sessionsManagement.js';
+import { ISessionsManagementService } from '../../../../services/sessions/common/sessionsManagement.js';
 import { AgentHostPermissionPickerDelegate } from './agentHostPermissionPickerDelegate.js';
 
 /**
@@ -39,7 +38,6 @@ export class AgentHostPermissionPickerActionItem extends PermissionPickerActionI
 	constructor(
 		action: MenuItemAction,
 		pickerOptions: IChatInputPickerOptions,
-		session: IObservable<IActiveSession | undefined>,
 		@IInstantiationService instantiationService: IInstantiationService,
 		@IActionWidgetService actionWidgetService: IActionWidgetService,
 		@IKeybindingService keybindingService: IKeybindingService,
@@ -49,10 +47,10 @@ export class AgentHostPermissionPickerActionItem extends PermissionPickerActionI
 		@IDialogService dialogService: IDialogService,
 		@IOpenerService openerService: IOpenerService,
 		@IStorageService storageService: IStorageService,
-		@IHoverService hoverService: IHoverService,
+		@ISessionsManagementService private readonly _sessionsManagementService: ISessionsManagementService,
 		@ISessionsProvidersService private readonly _sessionsProvidersService: ISessionsProvidersService,
 	) {
-		const delegate = instantiationService.createInstance(AgentHostPermissionPickerDelegate, session);
+		const delegate = instantiationService.createInstance(AgentHostPermissionPickerDelegate);
 		super(
 			action,
 			delegate,
@@ -65,21 +63,20 @@ export class AgentHostPermissionPickerActionItem extends PermissionPickerActionI
 			dialogService,
 			openerService,
 			storageService,
-			hoverService,
 		);
 		this._delegate = this._register(delegate);
 		// Initialized here (not as a class field) so the `derived` body can
 		// safely close over the parameter-property service references.
 		this._isResolvingActiveSessionConfig = derived(this, reader => {
-			const activeSession = session.read(reader);
-			if (!activeSession) {
+			const session = this._sessionsManagementService.activeSession.read(reader);
+			if (!session) {
 				return false;
 			}
-			const provider = this._sessionsProvidersService.getProvider(activeSession.providerId);
+			const provider = this._sessionsProvidersService.getProvider(session.providerId);
 			if (!provider || !isAgentHostProvider(provider)) {
 				return false;
 			}
-			return provider.isSessionConfigResolving(activeSession.sessionId).read(reader);
+			return provider.isSessionConfigResolving(session.sessionId).read(reader);
 		});
 
 		// The base widget's label is rendered on demand via `refresh()`. Keep it

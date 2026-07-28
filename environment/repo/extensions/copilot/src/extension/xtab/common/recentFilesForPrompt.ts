@@ -26,12 +26,7 @@ export function getRecentCodeSnippets(
 	computeTokens: (code: string) => number,
 	opts: PromptOptions,
 	neighborSnippets?: readonly INeighborFileSnippet[],
-): {
-	codeSnippets: string;
-	documents: Set<DocumentId>;
-	neighborSnippetsResult: AppendNeighborFileSnippetsResult | undefined;
-	subsections: RecentlyViewedSubsectionSnippets;
-} {
+): { codeSnippets: string; documents: Set<DocumentId>; neighborSnippetsResult: AppendNeighborFileSnippetsResult | undefined } {
 
 	const { includeViewedFiles, nDocuments, clippingStrategy } = opts.recentlyViewedDocuments;
 
@@ -45,47 +40,22 @@ export function getRecentCodeSnippets(
 		recentlyViewedCodeSnippets = docsBesidesActiveDoc.map(d => historyEntryToCodeSnippet(d));
 	}
 
-	// Keep the three sources in separate arrays (like `runGlobalBudgetCascade`)
-	// so per-subsection token counts can be reported. The appenders only read
-	// `docsInPrompt` for de-duplication, so splitting the output arrays does not
-	// change which snippets are selected; concatenating them in the same order
-	// (recent files, language context, neighbor files) reproduces the previous
-	// single-array output byte-for-byte.
 	const { snippets, docsInPrompt } = buildCodeSnippetsUsingPagedClipping(recentlyViewedCodeSnippets, computeTokens, opts);
 
-	const langCtxSnippets: string[] = [];
 	if (langCtx) {
-		appendLanguageContextSnippets(langCtx, langCtxSnippets, opts.languageContext.maxTokens, computeTokens);
+		appendLanguageContextSnippets(langCtx, snippets, opts.languageContext.maxTokens, computeTokens, opts.recentlyViewedDocuments.includeLineNumbers);
 	}
 
-	const neighborOutSnippets: string[] = [];
 	let neighborSnippetsResult: AppendNeighborFileSnippetsResult | undefined;
 	if (opts.neighborFiles.enabled && neighborSnippets && neighborSnippets.length > 0) {
-		neighborSnippetsResult = appendNeighborFileSnippets(neighborSnippets, neighborOutSnippets, docsInPrompt, opts.neighborFiles.maxTokens, computeTokens, opts.recentlyViewedDocuments.includeLineNumbers);
+		neighborSnippetsResult = appendNeighborFileSnippets(neighborSnippets, snippets, docsInPrompt, opts.neighborFiles.maxTokens, computeTokens, opts.recentlyViewedDocuments.includeLineNumbers);
 	}
 
 	return {
-		codeSnippets: [...snippets, ...langCtxSnippets, ...neighborOutSnippets].join('\n\n'),
+		codeSnippets: snippets.join('\n\n'),
 		documents: docsInPrompt,
 		neighborSnippetsResult,
-		subsections: {
-			recentlyViewedFiles: snippets.join('\n\n'),
-			languageContext: langCtxSnippets.join('\n\n'),
-			neighborFiles: neighborOutSnippets.join('\n\n'),
-		},
 	};
-}
-
-/**
- * Rendered strings for the three sources that make up the
- * `recently_viewed_code_snippets` block, kept separate so per-subsection token
- * counts can be reported. Each is the `\n\n`-joined snippets for that source
- * (empty string when the source contributed nothing).
- */
-export interface RecentlyViewedSubsectionSnippets {
-	readonly recentlyViewedFiles: string;
-	readonly languageContext: string;
-	readonly neighborFiles: string;
 }
 
 function formatLinesWithLineNumbers(
@@ -344,7 +314,6 @@ export function historyEntriesToCodeSnippet(entries: IXtabHistoryEntry[]): Recen
 
 /**
  * Append language context snippets to the snippets array, respecting the token budget.
- * Language context snippets omit line numbers because providers do not report source ranges.
  *
  * @returns the number of tokens consumed (matches the same per-snippet accounting
  * the function uses internally for budget decisions).
@@ -354,6 +323,7 @@ export function appendLanguageContextSnippets(
 	snippets: string[],
 	tokenBudget: number,
 	computeTokens: (code: string) => number,
+	includeLineNumbers: xtabPromptOptions.IncludeLineNumbersOption,
 ): number {
 	const initialBudget = tokenBudget;
 	for (const langCtxEntry of langCtx.items) {
@@ -373,11 +343,7 @@ export function appendLanguageContextSnippets(
 				break;
 			}
 			const documentId = DocumentId.create(ctx.uri.toString());
-			snippets.push(formatCodeSnippet(documentId, langCtxSnippet.split(/\r?\n/), {
-				truncated: false,
-				includeLineNumbers: xtabPromptOptions.IncludeLineNumbersOption.None,
-				startLineOffset: 0,
-			}));
+			snippets.push(formatCodeSnippet(documentId, langCtxSnippet.split(/\r?\n/), { truncated: false, includeLineNumbers, startLineOffset: 0 }));
 			tokenBudget = potentialBudget;
 		}
 	}
@@ -443,15 +409,10 @@ export function appendNeighborFileSnippets(
 	// Reverse so the highest-scoring snippet is appended last (closest to the current file).
 	for (let i = selected.length - 1; i >= 0; i--) {
 		const neighborSnippet = selected[i].snippet;
-		// Related (language-service) files omit line numbers, matching the language-context path;
-		// open-tab neighbors keep the configured line-number formatting.
-		const snippetIncludeLineNumbers = neighborSnippet.isFromRelatedFile
-			? xtabPromptOptions.IncludeLineNumbersOption.None
-			: includeLineNumbers;
 		snippets.push(formatCodeSnippet(
 			DocumentId.create(neighborSnippet.uri),
 			neighborSnippet.snippet.split(/\r?\n/),
-			{ truncated: false, includeLineNumbers: snippetIncludeLineNumbers, startLineOffset: neighborSnippet.lineRange.startLine },
+			{ truncated: false, includeLineNumbers, startLineOffset: neighborSnippet.lineRange.startLine },
 		));
 	}
 	const includedIndices = selected.map(s => s.originalIndex).sort((a, b) => a - b);
@@ -557,7 +518,6 @@ function clipAroundFocalRanges(
 	tokenBudget: number,
 	computeTokens: (s: string) => number,
 	includeLineNumbers: xtabPromptOptions.IncludeLineNumbersOption,
-	useLeftoverBudgetFromAbove: boolean,
 	result: { snippets: string[]; docsInPrompt: Set<DocumentId> },
 ): number | undefined {
 	if (tokenBudget <= 0) {
@@ -590,8 +550,7 @@ function clipAroundFocalRanges(
 		pageSize,
 		tokenBudget,
 		computeTokens,
-		false,
-		useLeftoverBudgetFromAbove
+		false
 	);
 
 	if (budgetLeft === tokenBudget) {
@@ -654,7 +613,6 @@ function buildCodeSnippetsGreedy(
 	const initialBudget = opts.recentlyViewedDocuments.maxTokens;
 	let maxTokenBudget = initialBudget;
 	const includeLineNumbers = opts.recentlyViewedDocuments.includeLineNumbers;
-	const useLeftoverBudgetFromAbove = opts.recentlyViewedDocuments.useLeftoverBudgetFromAbove;
 
 	for (const file of recentlyViewedCodeSnippets) {
 		const lines = file.content.getLines();
@@ -664,7 +622,7 @@ function buildCodeSnippetsGreedy(
 		if (file.focalRanges !== undefined) {
 			const budgetLeft = clipAroundFocalRanges(
 				file as { id: DocumentId; content: StringText; focalRanges: readonly OffsetRange[] },
-				pageSize, lines.length, maxTokenBudget, computeTokens, includeLineNumbers, useLeftoverBudgetFromAbove, result
+				pageSize, lines.length, maxTokenBudget, computeTokens, includeLineNumbers, result
 			);
 			if (budgetLeft === undefined) {
 				break;
@@ -701,7 +659,6 @@ function buildCodeSnippetsWithProportionalBudget(
 
 	const totalBudget = opts.recentlyViewedDocuments.maxTokens;
 	const includeLineNumbers = opts.recentlyViewedDocuments.includeLineNumbers;
-	const useLeftoverBudgetFromAbove = opts.recentlyViewedDocuments.useLeftoverBudgetFromAbove;
 
 	if (recentlyViewedCodeSnippets.length === 0) {
 		return { snippets: [], docsInPrompt: new Set(), tokensConsumed: 0 };
@@ -747,7 +704,7 @@ function buildCodeSnippetsWithProportionalBudget(
 		if (file.focalRanges !== undefined && file.focalRanges.length > 0) {
 			const budgetLeft = clipAroundFocalRanges(
 				file as { id: DocumentId; content: StringText; focalRanges: readonly OffsetRange[] },
-				pageSize, lines.length, effectiveBudget, computeTokens, includeLineNumbers, useLeftoverBudgetFromAbove, result
+				pageSize, lines.length, effectiveBudget, computeTokens, includeLineNumbers, result
 			);
 			unspentBudget = budgetLeft ?? effectiveBudget;
 		} else {
@@ -761,3 +718,4 @@ function buildCodeSnippetsWithProportionalBudget(
 	// of the entire pool, so consumed = totalBudget - finalUnspentBudget.
 	return { snippets: result.snippets.reverse(), docsInPrompt: result.docsInPrompt, tokensConsumed: totalBudget - unspentBudget };
 }
+

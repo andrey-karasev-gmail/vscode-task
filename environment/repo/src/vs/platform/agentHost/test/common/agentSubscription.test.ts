@@ -7,10 +7,10 @@ import assert from 'assert';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
-import { ActionType, type ActionEnvelope, type ClientChangesetAction } from '../../common/state/sessionActions.js';
-import { ChangesetStatus, MessageKind, SessionLifecycle, SessionStatus, TerminalClaimKind, TurnState, type ChangesetState, type RootState, type SessionState, type SessionSummary, type TerminalState } from '../../common/state/protocol/state.js';
-import { buildDefaultChatUri, createChatState, createDefaultChatSummary, ROOT_STATE_URI, StateComponents, type ChatState } from '../../common/state/sessionState.js';
-import { AgentSubscriptionManager, ChangesetStateSubscription, ChatStateSubscription, isActionEnvelopeRelevantToSubscriptionUris, RootStateSubscription, SessionStateSubscription, TerminalStateSubscription } from '../../common/state/agentSubscription.js';
+import { ActionType, type ActionEnvelope } from '../../common/state/sessionActions.js';
+import { MessageKind, SessionLifecycle, SessionStatus, TerminalClaimKind, TurnState, type RootState, type SessionState, type TerminalState } from '../../common/state/protocol/state.js';
+import { ROOT_STATE_URI, StateComponents } from '../../common/state/sessionState.js';
+import { AgentSubscriptionManager, RootStateSubscription, SessionStateSubscription, TerminalStateSubscription } from '../../common/state/agentSubscription.js';
 
 // Helpers
 
@@ -23,34 +23,19 @@ function makeRootState(overrides?: Partial<RootState>): RootState {
 	};
 }
 
-function makeSessionSummary(sessionUri: string): SessionSummary {
-	return {
-		resource: sessionUri,
-		provider: 'copilot',
-		title: 'Test',
-		status: SessionStatus.Idle,
-		createdAt: new Date(1).toISOString(),
-		modifiedAt: new Date(1).toISOString(),
-		project: { uri: 'file:///test-project', displayName: 'Test Project' },
-	};
-}
-
 function makeSessionState(sessionUri: string, overrides?: Partial<SessionState>): SessionState {
 	return {
-		provider: 'copilot',
-		title: 'Test',
-		status: SessionStatus.Idle,
-		project: { uri: 'file:///test-project', displayName: 'Test Project' },
+		summary: {
+			resource: sessionUri,
+			provider: 'copilot',
+			title: 'Test',
+			status: SessionStatus.Idle,
+			createdAt: 1,
+			modifiedAt: 1,
+			project: { uri: 'file:///test-project', displayName: 'Test Project' },
+		},
 		lifecycle: SessionLifecycle.Ready,
-		activeClients: [],
-		chats: [],
-		...overrides,
-	};
-}
-
-function makeChatState(chatUri: string, sessionSummary: SessionSummary = makeSessionSummary(sessionUri), overrides?: Partial<ChatState>): ChatState {
-	return {
-		...createChatState(createDefaultChatSummary(sessionSummary, chatUri)),
+		turns: [],
 		...overrides,
 	};
 }
@@ -67,10 +52,9 @@ function makeTerminalState(overrides?: Partial<TerminalState>): TerminalState {
 function makeEnvelope(action: ActionEnvelope['action'], serverSeq: number, origin?: ActionEnvelope['origin'], rejectionReason?: string, channel?: string): ActionEnvelope {
 	const resolvedChannel = channel ?? (
 		action.type.startsWith('root/') ? ROOT_STATE_URI
-			: action.type.startsWith('chat/') ? chatUri
-				: action.type.startsWith('terminal/') ? terminalUri
-					: action.type.startsWith('changeset/') ? changesetUri
-						: sessionUri
+			: action.type.startsWith('terminal/') ? terminalUri
+				: action.type.startsWith('changeset/') ? changesetUri
+					: sessionUri
 	);
 	return { channel: resolvedChannel, action, serverSeq, origin, rejectionReason };
 }
@@ -78,49 +62,7 @@ function makeEnvelope(action: ActionEnvelope['action'], serverSeq: number, origi
 const noop = () => { };
 const sessionUri = URI.from({ scheme: 'copilot', path: '/test-session' }).toString();
 const terminalUri = URI.from({ scheme: 'agenthost-terminal', path: '/term1' }).toString();
-const chatUri = buildDefaultChatUri(sessionUri);
 const changesetUri = `${sessionUri}/changeset/session`;
-
-suite('ChangesetStateSubscription', () => {
-	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
-
-	test('optimistically applies and reconciles file review state', () => {
-		const state: ChangesetState = {
-			status: ChangesetStatus.Ready,
-			files: [{
-				id: 'file:///test.txt',
-				edit: {
-					before: { uri: 'file:///test.txt', content: { uri: 'file:///before.txt' } },
-					after: { uri: 'file:///test.txt', content: { uri: 'file:///after.txt' } },
-				},
-			}],
-		};
-		const subscription = disposables.add(new ChangesetStateSubscription(changesetUri, 'c1', () => 1, noop));
-		subscription.handleSnapshot(state, 0);
-
-		const action: ClientChangesetAction = {
-			type: ActionType.ChangesetFilesReviewChanged,
-			files: ['file:///test.txt'],
-			reviewed: true,
-		};
-		const clientSeq = subscription.applyOptimistic(action);
-		const optimisticState = subscription.value as ChangesetState;
-		subscription.receiveEnvelope(makeEnvelope(action, 1, { clientId: 'c1', clientSeq }));
-
-		assert.deepStrictEqual({
-			optimisticReviewed: optimisticState.files[0].reviewed,
-			verifiedBeforeEcho: state.files[0].reviewed,
-			verifiedAfterEcho: subscription.verifiedValue?.files[0].reviewed,
-			pendingCleared: subscription.value === subscription.verifiedValue,
-		}, {
-			optimisticReviewed: true,
-			verifiedBeforeEcho: undefined,
-			verifiedAfterEcho: true,
-			pendingCleared: true,
-		});
-	});
-
-});
 
 // RootStateSubscription
 
@@ -223,18 +165,10 @@ suite('RootStateSubscription', () => {
 		const sub = disposables.add(new RootStateSubscription('c1', noop));
 		sub.handleSnapshot(makeRootState(), 0);
 		const err = new Error('failed');
-		const errors: Error[] = [];
-		disposables.add(sub.onDidError(error => errors.push(error)));
 		sub.setError(err);
-		assert.deepStrictEqual({
-			value: sub.value,
-			verifiedValueExists: !!sub.verifiedValue,
-			errors,
-		}, {
-			value: err,
-			verifiedValueExists: true,
-			errors: [err],
-		});
+		assert.strictEqual(sub.value, err);
+		// verifiedValue should still be the state
+		assert.ok(sub.verifiedValue);
 	});
 });
 
@@ -284,9 +218,9 @@ suite('SessionStateSubscription', () => {
 		});
 
 		assert.strictEqual(clientSeq, 1);
-		assert.strictEqual((sub.value as SessionState).title, 'Optimistic');
+		assert.strictEqual((sub.value as SessionState).summary.title, 'Optimistic');
 		// verifiedValue should remain unchanged
-		assert.strictEqual(sub.verifiedValue!.title, 'Test');
+		assert.strictEqual(sub.verifiedValue!.summary.title, 'Test');
 	});
 
 	test('confirmed own action removes pending and updates confirmed', () => {
@@ -306,9 +240,9 @@ suite('SessionStateSubscription', () => {
 		));
 
 		// After confirmation, verifiedValue should match
-		assert.strictEqual(sub.verifiedValue!.title, 'Optimistic');
+		assert.strictEqual(sub.verifiedValue!.summary.title, 'Optimistic');
 		// No pending, value falls through to confirmed
-		assert.strictEqual((sub.value as SessionState).title, 'Optimistic');
+		assert.strictEqual((sub.value as SessionState).summary.title, 'Optimistic');
 	});
 
 	test('rejected own action removes pending without updating confirmed', () => {
@@ -329,9 +263,9 @@ suite('SessionStateSubscription', () => {
 		));
 
 		// Confirmed state unchanged
-		assert.strictEqual(sub.verifiedValue!.title, 'Test');
+		assert.strictEqual(sub.verifiedValue!.summary.title, 'Test');
 		// No more pending, value = confirmed
-		assert.strictEqual((sub.value as SessionState).title, 'Test');
+		assert.strictEqual((sub.value as SessionState).summary.title, 'Test');
 	});
 
 	test('foreign action updates confirmed and recomputes optimistic', () => {
@@ -354,21 +288,34 @@ suite('SessionStateSubscription', () => {
 		// Confirmed state should have SessionReady applied
 		assert.strictEqual(sub.verifiedValue!.lifecycle, SessionLifecycle.Ready);
 		// Optimistic should still have 'Local' title on top
-		assert.strictEqual((sub.value as SessionState).title, 'Local');
+		assert.strictEqual((sub.value as SessionState).summary.title, 'Local');
 	});
 
-	test('server terminal turn action remains ignored by session subscription', () => {
+	test('server terminal turn action drops stale optimistic turn start', () => {
 		const sub = createSub();
-		const state = makeSessionState(sessionUri);
-		sub.handleSnapshot(state, 0);
+		sub.handleSnapshot(makeSessionState(sessionUri), 0);
+
+		sub.applyOptimistic({
+			type: ActionType.SessionTurnStarted,
+			turnId: 'turn-1',
+			message: { text: 'hello', origin: { kind: MessageKind.User } },
+		});
+
+		assert.strictEqual((sub.value as SessionState).activeTurn?.id, 'turn-1');
 
 		sub.receiveEnvelope(makeEnvelope(
-			{ type: ActionType.ChatTurnComplete, turnId: 'turn-1', duration: 1000 },
+			{ type: ActionType.SessionTurnComplete, turnId: 'turn-1' },
 			1,
 			undefined,
 		));
 
-		assert.deepStrictEqual(sub.value, state);
+		assert.deepStrictEqual({
+			activeTurn: (sub.value as SessionState).activeTurn,
+			turns: (sub.value as SessionState).turns.map(turn => ({ id: turn.id, state: turn.state })),
+		}, {
+			activeTurn: undefined,
+			turns: [{ id: 'turn-1', state: TurnState.Complete }],
+		});
 	});
 
 	test('after all pending cleared, value falls through to verifiedValue', () => {
@@ -400,12 +347,12 @@ suite('SessionStateSubscription', () => {
 			title: 'Pending',
 		});
 
-		assert.strictEqual((sub.value as SessionState).title, 'Pending');
+		assert.strictEqual((sub.value as SessionState).summary.title, 'Pending');
 
 		sub.clearPending();
 
 		// Should fall back to confirmed
-		assert.strictEqual((sub.value as SessionState).title, 'Test');
+		assert.strictEqual((sub.value as SessionState).summary.title, 'Test');
 	});
 
 	test('ignores actions for different session', () => {
@@ -420,7 +367,7 @@ suite('SessionStateSubscription', () => {
 			'copilot:/other-session',
 		));
 
-		assert.strictEqual((sub.value as SessionState).title, 'Test');
+		assert.strictEqual((sub.value as SessionState).summary.title, 'Test');
 	});
 
 	test('buffers envelopes before snapshot and replays after', () => {
@@ -435,7 +382,7 @@ suite('SessionStateSubscription', () => {
 
 		sub.handleSnapshot(makeSessionState(sessionUri), 1);
 
-		assert.strictEqual((sub.value! as SessionState).title, 'Buffered');
+		assert.strictEqual((sub.value! as SessionState).summary.title, 'Buffered');
 	});
 
 	test('fires onDidChange on optimistic apply', () => {
@@ -451,58 +398,7 @@ suite('SessionStateSubscription', () => {
 		});
 
 		assert.strictEqual(fired.length, 1);
-		assert.strictEqual(fired[0].title, 'Changed');
-	});
-});
-
-// ChatStateSubscription
-
-suite('ChatStateSubscription', () => {
-
-	let disposables: DisposableStore;
-	let seq: number;
-
-	setup(() => {
-		disposables = new DisposableStore();
-		seq = 0;
-	});
-
-	teardown(() => {
-		disposables.dispose();
-	});
-
-	ensureNoDisposablesAreLeakedInTestSuite();
-
-	function createSub(uri: string = chatUri, clientId: string = 'c1'): ChatStateSubscription {
-		return disposables.add(new ChatStateSubscription(uri, clientId, () => ++seq, noop));
-	}
-
-	test('server terminal turn action drops stale optimistic turn start', () => {
-		const sub = createSub();
-		sub.handleSnapshot(makeChatState(chatUri), 0);
-
-		sub.applyOptimistic({
-			type: ActionType.ChatTurnStarted,
-			turnId: 'turn-1',
-			startedAt: '2025-01-01T00:00:00.000Z',
-			message: { text: 'hello', origin: { kind: MessageKind.User } },
-		});
-
-		assert.strictEqual((sub.value as ChatState | undefined)?.activeTurn?.id, 'turn-1');
-
-		sub.receiveEnvelope(makeEnvelope(
-			{ type: ActionType.ChatTurnComplete, turnId: 'turn-1', duration: 1000 },
-			1,
-			undefined,
-		));
-
-		assert.deepStrictEqual({
-			activeTurn: (sub.value as ChatState | undefined)?.activeTurn,
-			turns: (sub.value as ChatState | undefined)?.turns.map(turn => ({ id: turn.id, state: turn.state })),
-		}, {
-			activeTurn: undefined,
-			turns: [{ id: 'turn-1', state: TurnState.Complete }],
-		});
+		assert.strictEqual(fired[0].summary.title, 'Changed');
 	});
 });
 
@@ -534,39 +430,6 @@ suite('TerminalStateSubscription', () => {
 		assert.deepStrictEqual((sub.value as TerminalState).content, [
 			{ type: 'unclassified', value: 'hello' },
 		]);
-	});
-
-	test('data between command executed and finished is attributed to the command', () => {
-		const sub = disposables.add(new TerminalStateSubscription(terminalUri, 'c1', noop));
-		sub.handleSnapshot(makeTerminalState(), 0);
-
-		// The server dispatches data in stream order relative to command
-		// events, so a command's output arrives between the executed and
-		// finished actions and must land in the command part, not in a
-		// trailing unclassified part.
-		sub.receiveEnvelope(makeEnvelope(
-			{ type: ActionType.TerminalCommandExecuted, commandId: 'cmd-1', commandLine: 'echo hi', timestamp: 1000 },
-			1,
-		));
-		sub.receiveEnvelope(makeEnvelope(
-			{ type: ActionType.TerminalData, data: 'hi\r\n' },
-			2,
-		));
-		sub.receiveEnvelope(makeEnvelope(
-			{ type: ActionType.TerminalCommandFinished, commandId: 'cmd-1', exitCode: 0, durationMs: 5 },
-			3,
-		));
-
-		assert.deepStrictEqual((sub.value as TerminalState).content, [{
-			type: 'command',
-			commandId: 'cmd-1',
-			commandLine: 'echo hi',
-			output: 'hi\r\n',
-			timestamp: 1000,
-			isComplete: true,
-			exitCode: 0,
-			durationMs: 5,
-		}]);
 	});
 
 	test('ignores terminal actions for other URIs', () => {
@@ -626,7 +489,7 @@ suite('AgentSubscriptionManager', () => {
 
 	ensureNoDisposablesAreLeakedInTestSuite();
 
-	function createManager(subscribe: (resource: URI) => Promise<{ resource: string; state: SessionState | TerminalState | ChangesetState; fromSeq: number }> = async (resource) => {
+	function createManager(subscribe: (resource: URI) => Promise<{ resource: string; state: SessionState | TerminalState; fromSeq: number }> = async (resource) => {
 		subscribedResources.push(resource.toString());
 		const key = resource.toString();
 		if (key.startsWith('copilot:')) {
@@ -661,7 +524,7 @@ suite('AgentSubscriptionManager', () => {
 	test('getSubscription returns IReference with subscription', async () => {
 		const mgr = createManager();
 		const uri = URI.parse(sessionUri);
-		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 
 		assert.ok(ref.object);
 		assert.strictEqual(ref.object.value, undefined); // not yet initialized (async)
@@ -676,8 +539,8 @@ suite('AgentSubscriptionManager', () => {
 	test('second call for same resource increments refcount', async () => {
 		const mgr = createManager();
 		const uri = URI.parse(sessionUri);
-		const ref1 = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
-		const ref2 = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const ref1 = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
+		const ref2 = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 
 		await new Promise(r => setTimeout(r, 0));
 
@@ -696,7 +559,7 @@ suite('AgentSubscriptionManager', () => {
 	test('disposing last ref calls unsubscribe callback', async () => {
 		const mgr = createManager();
 		const uri = URI.parse(sessionUri);
-		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 
 		await new Promise(r => setTimeout(r, 0));
 
@@ -709,7 +572,7 @@ suite('AgentSubscriptionManager', () => {
 		mgr.handleRootSnapshot(makeRootState(), 0);
 
 		const uri = URI.parse(sessionUri);
-		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 		await new Promise(r => setTimeout(r, 0));
 
 		// Send a root action
@@ -724,36 +587,15 @@ suite('AgentSubscriptionManager', () => {
 			{ type: ActionType.SessionTitleChanged, title: 'Routed' },
 			2,
 		));
-		assert.strictEqual((ref.object.value as SessionState).title, 'Routed');
+		assert.strictEqual((ref.object.value as SessionState).summary.title, 'Routed');
 
 		ref.dispose();
-	});
-
-	test('isActionEnvelopeRelevantToSubscriptionUris filters by subscribed channel', () => {
-		assert.deepStrictEqual({
-			rootVariant: isActionEnvelopeRelevantToSubscriptionUris(
-				makeEnvelope({ type: ActionType.RootActiveSessionsChanged, activeSessions: 1 }, 1, undefined, undefined, ROOT_STATE_URI),
-				['ahp-root:'],
-			),
-			rootOnlyGetsSession: isActionEnvelopeRelevantToSubscriptionUris(
-				makeEnvelope({ type: ActionType.SessionTitleChanged, title: 'Nope' }, 2),
-				['ahp-root:'],
-			),
-			exactSession: isActionEnvelopeRelevantToSubscriptionUris(
-				makeEnvelope({ type: ActionType.SessionTitleChanged, title: 'Yep' }, 3),
-				['ahp-root:', sessionUri],
-			),
-		}, {
-			rootVariant: true,
-			rootOnlyGetsSession: false,
-			exactSession: true,
-		});
 	});
 
 	test('creating session subscription for copilot: URI', async () => {
 		const mgr = createManager();
 		const mySessionUri = URI.from({ scheme: 'copilot', path: '/my-session' });
-		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, mySessionUri, 'test');
+		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, mySessionUri);
 		await new Promise(r => setTimeout(r, 0));
 
 		assert.ok(ref.object.value);
@@ -765,7 +607,7 @@ suite('AgentSubscriptionManager', () => {
 	test('creating terminal subscription for terminal URI', async () => {
 		const mgr = createManager();
 		const uri = URI.parse(terminalUri);
-		const ref = mgr.getSubscription<TerminalState>(StateComponents.Terminal, uri, 'test');
+		const ref = mgr.getSubscription<TerminalState>(StateComponents.Terminal, uri);
 		await new Promise(r => setTimeout(r, 0));
 
 		assert.ok(ref.object.value);
@@ -777,7 +619,7 @@ suite('AgentSubscriptionManager', () => {
 	test('dispatchOptimistic applies to matching session subscription', async () => {
 		const mgr = createManager();
 		const uri = URI.parse(sessionUri);
-		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 		await new Promise(r => setTimeout(r, 0));
 
 		const clientSeq = mgr.dispatchOptimistic(uri.toString(), {
@@ -786,43 +628,9 @@ suite('AgentSubscriptionManager', () => {
 		});
 
 		assert.ok(clientSeq > 0);
-		assert.strictEqual((ref.object.value as SessionState).title, 'Dispatched');
+		assert.strictEqual((ref.object.value as SessionState).summary.title, 'Dispatched');
 		// verifiedValue unchanged
-		assert.strictEqual(ref.object.verifiedValue!.title, 'Test');
-
-		ref.dispose();
-	});
-
-	test('dispatchOptimistic applies to matching changeset subscription', async () => {
-		const state: ChangesetState = {
-			status: ChangesetStatus.Ready,
-			files: [{
-				id: 'file:///test.txt',
-				edit: {
-					after: { uri: 'file:///test.txt', content: { uri: 'file:///after.txt' } },
-				},
-			}],
-		};
-		const mgr = createManager(async resource => ({ resource: resource.toString(), state, fromSeq: 0 }));
-		const uri = URI.parse(changesetUri);
-		const ref = mgr.getSubscription<ChangesetState>(StateComponents.Changeset, uri, 'test');
-		await new Promise(r => setTimeout(r, 0));
-
-		const clientSeq = mgr.dispatchOptimistic(uri.toString(), {
-			type: ActionType.ChangesetFilesReviewChanged,
-			files: ['file:///test.txt'],
-			reviewed: true,
-		});
-
-		assert.deepStrictEqual({
-			clientSeq,
-			optimisticReviewed: (ref.object.value as ChangesetState).files[0].reviewed,
-			verifiedReviewed: ref.object.verifiedValue?.files[0].reviewed,
-		}, {
-			clientSeq: 1,
-			optimisticReviewed: true,
-			verifiedReviewed: undefined,
-		});
+		assert.strictEqual(ref.object.verifiedValue!.summary.title, 'Test');
 
 		ref.dispose();
 	});
@@ -830,8 +638,8 @@ suite('AgentSubscriptionManager', () => {
 	test('dispose clears all subscriptions and calls unsubscribe for each', async () => {
 		const mgr = createManager();
 
-		const ref1 = mgr.getSubscription<SessionState>(StateComponents.Session, URI.parse(sessionUri), 'test');
-		const ref2 = mgr.getSubscription<TerminalState>(StateComponents.Terminal, URI.parse(terminalUri), 'test');
+		const ref1 = mgr.getSubscription<SessionState>(StateComponents.Session, URI.parse(sessionUri));
+		const ref2 = mgr.getSubscription<TerminalState>(StateComponents.Terminal, URI.parse(terminalUri));
 		await new Promise(r => setTimeout(r, 0));
 
 		// Remove the manager from disposables so we can dispose it manually
@@ -858,7 +666,7 @@ suite('AgentSubscriptionManager', () => {
 		const uri = URI.parse(sessionUri);
 
 		// Create a subscription via getSubscription
-		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 		await new Promise(r => setTimeout(r, 0));
 
 		// Get it unmanaged
@@ -882,21 +690,21 @@ suite('AgentSubscriptionManager', () => {
 			if (subscribeAttempts === 1) {
 				throw new Error('not found yet');
 			}
-			return { resource: resource.toString(), state: makeSessionState(resource.toString(), { title: 'Retried' }), fromSeq: 0 };
+			return { resource: resource.toString(), state: makeSessionState(resource.toString(), { summary: { ...makeSessionState(resource.toString()).summary, title: 'Retried' } }), fromSeq: 0 };
 		});
 		const uri = URI.parse(sessionUri);
 
-		const failedRef = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const failedRef = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 		await new Promise(r => setTimeout(r, 0));
 
 		assert.ok(failedRef.object.value instanceof Error);
 
-		const retryRef = mgr.getSubscription<SessionState>(StateComponents.Session, uri, 'test');
+		const retryRef = mgr.getSubscription<SessionState>(StateComponents.Session, uri);
 		await new Promise(r => setTimeout(r, 0));
 
 		assert.deepStrictEqual({
 			subscribeAttempts,
-			retriedTitle: (retryRef.object.value as SessionState).title,
+			retriedTitle: (retryRef.object.value as SessionState).summary.title,
 			unmanagedIsRetry: mgr.getSubscriptionUnmanaged<SessionState>(uri) === retryRef.object,
 		}, {
 			subscribeAttempts: 2,
@@ -909,81 +717,5 @@ suite('AgentSubscriptionManager', () => {
 
 		retryRef.dispose();
 		assert.strictEqual(mgr.getSubscriptionUnmanaged<SessionState>(uri), undefined);
-	});
-
-	test('getActiveSubscriptions reports kind, refCount, holders and status per active subscription', async () => {
-		const mgr = createManager();
-		const sUri = URI.parse(sessionUri);
-		const tUri = URI.parse(terminalUri);
-
-		const sessionRef = mgr.getSubscription<SessionState>(StateComponents.Session, sUri, 'SessionHolder');
-		const sessionRef2 = mgr.getSubscription<SessionState>(StateComponents.Session, sUri, 'SessionHolder');
-		const terminalRef = mgr.getSubscription<TerminalState>(StateComponents.Terminal, tUri, 'TerminalHolder');
-
-		const map = () => mgr.getActiveSubscriptions().map(s => ({ resource: s.resource.toString(), kind: s.kind, refCount: s.refCount, holders: s.holders, status: s.status }));
-		const pending = map();
-
-		await new Promise(r => setTimeout(r, 0));
-
-		const active = map();
-
-		assert.deepStrictEqual({ pending, active }, {
-			pending: [
-				{ resource: sessionUri, kind: StateComponents.Session, refCount: 2, holders: [{ owner: 'SessionHolder', count: 2 }], status: 'pending' },
-				{ resource: terminalUri, kind: StateComponents.Terminal, refCount: 1, holders: [{ owner: 'TerminalHolder', count: 1 }], status: 'pending' },
-			],
-			active: [
-				{ resource: sessionUri, kind: StateComponents.Session, refCount: 2, holders: [{ owner: 'SessionHolder', count: 2 }], status: 'snapshot' },
-				{ resource: terminalUri, kind: StateComponents.Terminal, refCount: 1, holders: [{ owner: 'TerminalHolder', count: 1 }], status: 'snapshot' },
-			],
-		});
-
-		sessionRef.dispose();
-		sessionRef2.dispose();
-		terminalRef.dispose();
-
-		assert.strictEqual(mgr.getActiveSubscriptions().length, 0);
-	});
-
-	test('getActiveSubscriptions tracks distinct holders and drops them as references are disposed', async () => {
-		const mgr = createManager();
-		const sUri = URI.parse(sessionUri);
-
-		const refA = mgr.getSubscription<SessionState>(StateComponents.Session, sUri, 'HolderA');
-		const refB = mgr.getSubscription<SessionState>(StateComponents.Session, sUri, 'HolderB');
-		const refB2 = mgr.getSubscription<SessionState>(StateComponents.Session, sUri, 'HolderB');
-		await new Promise(r => setTimeout(r, 0));
-
-		const withAll = mgr.getActiveSubscriptions()[0].holders;
-
-		refB.dispose();
-		const afterOneB = mgr.getActiveSubscriptions()[0].holders;
-
-		// Disposing the same reference twice must not over-remove holders.
-		refB.dispose();
-		const afterDoubleDispose = mgr.getActiveSubscriptions()[0].holders;
-
-		refA.dispose();
-		refB2.dispose();
-
-		assert.deepStrictEqual({ withAll, afterOneB, afterDoubleDispose, remaining: mgr.getActiveSubscriptions().length }, {
-			// Sorted by descending count, so HolderB (2) precedes HolderA (1).
-			withAll: [{ owner: 'HolderB', count: 2 }, { owner: 'HolderA', count: 1 }],
-			afterOneB: [{ owner: 'HolderA', count: 1 }, { owner: 'HolderB', count: 1 }],
-			afterDoubleDispose: [{ owner: 'HolderA', count: 1 }, { owner: 'HolderB', count: 1 }],
-			remaining: 0,
-		});
-	});
-
-	test('getActiveSubscriptions reports error status for a failed subscription', async () => {
-		const mgr = createManager(async () => { throw new Error('nope'); });
-		const ref = mgr.getSubscription<SessionState>(StateComponents.Session, URI.parse(sessionUri), 'test');
-		await new Promise(r => setTimeout(r, 0));
-
-		assert.deepStrictEqual(
-			mgr.getActiveSubscriptions().map(s => ({ kind: s.kind, status: s.status })),
-			[{ kind: StateComponents.Session, status: 'error' }],
-		);
-		ref.dispose();
 	});
 });

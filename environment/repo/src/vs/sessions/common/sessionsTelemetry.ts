@@ -15,7 +15,7 @@ export type SessionsInteractionButton =
 	| 'openTerminal'
 	| 'openInVSCode';
 
-export type SessionsInteractionSource = 'menu' | 'actionWidget' | 'titleBar' | 'sidebar';
+export type SessionsInteractionSource = 'menu' | 'actionWidget';
 
 type SessionsInteractionEvent = {
 	button: string;
@@ -26,7 +26,7 @@ type SessionsInteractionClassification = {
 	owner: 'osortega';
 	comment: 'Tracks user interactions with buttons in the Agents window';
 	button: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The identifier of the button that was clicked' };
-	source?: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The UI surface that triggered the interaction (menu, actionWidget, titleBar or sidebar)' };
+	source?: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The UI surface that triggered the interaction (menu or actionWidget)' };
 };
 
 /**
@@ -38,18 +38,18 @@ export function logSessionsInteraction(telemetryService: ITelemetryService, butt
 
 // --- Changes panel interactions ---
 
-type SidePanelToggleEvent = {
+type ChangesViewTogglePanelEvent = {
 	visible: boolean;
 };
 
-type SidePanelToggleClassification = {
-	owner: 'sandy081';
-	comment: 'Tracks when the user toggles the Agents window side panel (editor area + auxiliary bar) open or closed.';
-	visible: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the side panel is now visible.' };
+type ChangesViewTogglePanelClassification = {
+	owner: 'osortega';
+	comment: 'Tracks when the user toggles the Changes panel open or closed.';
+	visible: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the Changes panel is now visible.' };
 };
 
-export function logSidePanelToggle(telemetryService: ITelemetryService, visible: boolean): void {
-	telemetryService.publicLog2<SidePanelToggleEvent, SidePanelToggleClassification>('vscodeAgents.layout/toggleSidePanel', { visible });
+export function logChangesViewToggle(telemetryService: ITelemetryService, visible: boolean): void {
+	telemetryService.publicLog2<ChangesViewTogglePanelEvent, ChangesViewTogglePanelClassification>('vscodeAgents.changesView/togglePanel', { visible });
 }
 
 type ChangesViewVersionModeChangeEvent = {

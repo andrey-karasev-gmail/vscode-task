@@ -3,6 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+// version: 3
+
 declare module 'vscode' {
 	/**
 	 * Represents the status of a chat session.
@@ -708,18 +710,10 @@ declare module 'vscode' {
 		readonly inputCost?: number;
 		readonly outputCost?: number;
 		readonly cacheCost?: number;
-		readonly cacheWriteCost?: number;
 		readonly longContextInputCost?: number;
 		readonly longContextOutputCost?: number;
 		readonly longContextCacheCost?: number;
-		readonly longContextCacheWriteCost?: number;
 		readonly priceCategory?: string;
-		readonly promo?: {
-			readonly id: string;
-			readonly discountPercent: number;
-			readonly endsAt: string;
-			readonly message: string;
-		};
 		readonly maxInputTokens?: number;
 		readonly maxOutputTokens?: number;
 		readonly capabilities?: {

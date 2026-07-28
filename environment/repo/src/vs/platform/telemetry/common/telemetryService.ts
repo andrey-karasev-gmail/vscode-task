@@ -135,7 +135,7 @@ export class TelemetryService implements ITelemetryService {
 		}
 	}
 
-	setCommonProperty(name: string, value: string | boolean): void {
+	setCommonProperty(name: string, value: string): void {
 		this._commonProperties[name] = value;
 	}
 

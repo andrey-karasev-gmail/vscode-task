@@ -6,7 +6,7 @@
 import * as sinon from 'sinon';
 import assert from 'assert';
 import { generateUuid } from '../../../../../base/common/uuid.js';
-import { ExtensionState, AutoCheckUpdatesConfigurationKey, AutoUpdateConfigurationKey, AutoUpdateDelayConfigurationKey, ExtensionRuntimeActionType, AutoUpdateConfigurationValue } from '../../common/extensions.js';
+import { ExtensionState, AutoCheckUpdatesConfigurationKey, AutoUpdateConfigurationKey, ExtensionRuntimeActionType, AutoUpdateConfigurationValue } from '../../common/extensions.js';
 import { ExtensionsWorkbenchService } from '../../browser/extensionsWorkbenchService.js';
 import {
 	IExtensionManagementService, IExtensionGalleryService, ILocalExtension, IGalleryExtension,
@@ -59,7 +59,6 @@ import { IUserDataProfileService } from '../../../../services/userDataProfile/co
 import { toUserDataProfile } from '../../../../../platform/userDataProfile/common/userDataProfile.js';
 import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
 import { IMeteredConnectionService } from '../../../../../platform/meteredConnection/common/meteredConnection.js';
-import { ExtensionGalleryManifestStatus, IExtensionGalleryManifestService } from '../../../../../platform/extensionManagement/common/extensionGalleryManifest.js';
 
 suite('ExtensionsWorkbenchServiceTest', () => {
 
@@ -87,12 +86,6 @@ suite('ExtensionsWorkbenchServiceTest', () => {
 		instantiationService.stub(IProductService, TestProductService);
 
 		instantiationService.stub(IExtensionGalleryService, ExtensionGalleryService);
-		instantiationService.stub(IExtensionGalleryManifestService, {
-			onDidChangeExtensionGalleryManifest: Event.None,
-			onDidChangeExtensionGalleryManifestStatus: Event.None,
-			extensionGalleryManifestStatus: ExtensionGalleryManifestStatus.Unavailable,
-			async getExtensionGalleryManifest() { return null; }
-		});
 		instantiationService.stub(IURLService, NativeURLService);
 		instantiationService.stub(ISharedProcessService, TestSharedProcessService);
 		instantiationService.stub(IContextKeyService, new MockContextKeyService());
@@ -496,15 +489,15 @@ suite('ExtensionsWorkbenchServiceTest', () => {
 		assert.strictEqual(testObject.isAutoUpdateDelayed(testObject.local[0]), false);
 	});
 
-	test('test getAutoUpdateValue normalizes legacy and migrated values', async () => {
+	test('test getAutoUpdateValue normalizes legacy insiders values', async () => {
 		const expected = new Map<unknown, AutoUpdateConfigurationValue>([
-			['on', 'on'],
-			['off', 'off'],
-			['delayed', 'on'],
-			['onlySelectedExtensions', 'off'],
-			[true, 'on'],
-			[false, 'off'],
-			['onlyEnabledExtensions', 'on'],
+			['on', true],
+			['delayed', true],
+			['off', false],
+			['onlySelectedExtensions', false],
+			[true, true],
+			[false, false],
+			['onlyEnabledExtensions', 'onlyEnabledExtensions'],
 		]);
 		for (const [configured, normalized] of expected) {
 			stubConfiguration(configured);
@@ -1799,7 +1792,6 @@ suite('ExtensionsWorkbenchServiceTest', () => {
 	function stubConfiguration(autoUpdateValue?: any, autoCheckUpdatesValue?: any): void {
 		const values: any = {
 			[AutoUpdateConfigurationKey]: autoUpdateValue ?? true,
-			[AutoUpdateDelayConfigurationKey]: 2,
 			[AutoCheckUpdatesConfigurationKey]: autoCheckUpdatesValue ?? true
 		};
 		const emitter = disposableStore.add(new Emitter<IConfigurationChangeEvent>());

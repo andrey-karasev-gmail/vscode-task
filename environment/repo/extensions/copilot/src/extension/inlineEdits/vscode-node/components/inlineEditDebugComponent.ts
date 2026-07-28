@@ -91,7 +91,7 @@ export class InlineEditDebugComponent extends Disposable {
 			await openIssueReporter({
 				title: '',
 				data: data.toString(),
-				issueBody: 'Please describe the expected outcome and attach a screenshot!',
+				issueBody: '# Description\nPlease describe the expected outcome and attach a screenshot!',
 				public: !isInternalUser
 			});
 		}));

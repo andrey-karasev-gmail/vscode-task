@@ -288,7 +288,9 @@ export class InlineSuggestionHintsContentWidget extends Disposable implements IC
 				enabled: true,
 				tooltip: c.command.tooltip || '',
 				label: c.command.title,
-				run: () => this._commandService.executeCommand(c.command.id, ...(c.command.arguments ?? [])),
+				run: (event) => {
+					return this._commandService.executeCommand(c.command.id);
+				},
 			}));
 
 			for (const [_, group] of this.inlineCompletionsActionsMenus.getActions()) {

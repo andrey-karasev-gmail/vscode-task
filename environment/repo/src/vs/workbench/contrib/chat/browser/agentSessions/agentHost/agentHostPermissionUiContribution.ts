@@ -10,16 +10,15 @@ import { autorun } from '../../../../../../base/common/observable.js';
 import { localize } from '../../../../../../nls.js';
 import {
 	AgentHostPermissionMode,
-	IAgentHostResourceService,
+	IAgentHostPermissionService,
 	IPendingResourceRequest,
-} from '../../../../../../platform/agentHost/common/agentHostResourceService.js';
+} from '../../../../../../platform/agentHost/common/agentHostPermissionService.js';
 import { AGENT_HOST_SCHEME, agentHostAuthority } from '../../../../../../platform/agentHost/common/agentHostUri.js';
 import { CommandsRegistry } from '../../../../../../platform/commands/common/commands.js';
 import { ILabelService } from '../../../../../../platform/label/common/label.js';
 import { ServicesAccessor } from '../../../../../../platform/instantiation/common/instantiation.js';
 import { IWorkbenchContribution } from '../../../../../common/contributions.js';
 import {
-	ChatInputNotificationActionKind,
 	ChatInputNotificationSeverity,
 	IChatInputNotification,
 	IChatInputNotificationService,
@@ -30,19 +29,19 @@ const ALLOW_ALWAYS_COMMAND = '_agentHost.permission.allowAlways';
 const DENY_COMMAND = '_agentHost.permission.deny';
 
 CommandsRegistry.registerCommand(ALLOW_COMMAND, (accessor: ServicesAccessor, requestId: string) => {
-	accessor.get(IAgentHostResourceService).findPending(requestId)?.allow();
+	accessor.get(IAgentHostPermissionService).findPending(requestId)?.allow();
 });
 
 CommandsRegistry.registerCommand(ALLOW_ALWAYS_COMMAND, (accessor: ServicesAccessor, requestId: string) => {
-	accessor.get(IAgentHostResourceService).findPending(requestId)?.allowAlways();
+	accessor.get(IAgentHostPermissionService).findPending(requestId)?.allowAlways();
 });
 
 CommandsRegistry.registerCommand(DENY_COMMAND, (accessor: ServicesAccessor, requestId: string) => {
-	accessor.get(IAgentHostResourceService).findPending(requestId)?.deny();
+	accessor.get(IAgentHostPermissionService).findPending(requestId)?.deny();
 });
 
 /**
- * Bridges {@link IAgentHostResourceService} to the chat input notification
+ * Bridges {@link IAgentHostPermissionService} to the chat input notification
  * banner. While there are pending permission requests, the oldest one is
  * shown above the chat input with three actions:
  *
@@ -61,7 +60,7 @@ export class AgentHostPermissionUiContribution extends Disposable implements IWo
 	private _lastRequestId: string | undefined;
 
 	constructor(
-		@IAgentHostResourceService private readonly _permissionService: IAgentHostResourceService,
+		@IAgentHostPermissionService private readonly _permissionService: IAgentHostPermissionService,
 		@IChatInputNotificationService private readonly _chatInputNotificationService: IChatInputNotificationService,
 		@ILabelService private readonly _labelService: ILabelService,
 	) {
@@ -126,19 +125,16 @@ export class AgentHostPermissionUiContribution extends Disposable implements IWo
 			description,
 			actions: [
 				{
-					kind: ChatInputNotificationActionKind.Command,
 					label: localize('agentHost.permission.deny', "Deny"),
 					commandId: DENY_COMMAND,
 					commandArgs: [request.id],
 				},
 				{
-					kind: ChatInputNotificationActionKind.Command,
 					label: localize('agentHost.permission.allow', "Allow"),
 					commandId: ALLOW_COMMAND,
 					commandArgs: [request.id],
 				},
 				{
-					kind: ChatInputNotificationActionKind.Command,
 					label: localize('agentHost.permission.allowAlways', "Always Allow"),
 					commandId: ALLOW_ALWAYS_COMMAND,
 					commandArgs: [request.id],

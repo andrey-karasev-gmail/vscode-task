@@ -4,7 +4,6 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Codicon } from '../../../../../base/common/codicons.js';
-import { IObservable } from '../../../../../base/common/observable.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { localize } from '../../../../../nls.js';
@@ -12,24 +11,22 @@ import { ActionListItemKind, IActionListItem } from '../../../../../platform/act
 import { IActionWidgetService } from '../../../../../platform/actionWidget/browser/actionWidget.js';
 import { ClaudeSessionConfigKey } from '../../../../../platform/agentHost/common/claudeSessionConfigKeys.js';
 import { SessionConfigPropertySchema } from '../../../../../platform/agentHost/common/state/protocol/commands.js';
-import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
 import { IOpenerService } from '../../../../../platform/opener/common/opener.js';
 import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
 import { ISessionsProvidersService } from '../../../../services/sessions/browser/sessionsProvidersService.js';
-import { IActiveSession } from '../../../../services/sessions/common/sessionsManagement.js';
+import { ISessionsManagementService } from '../../../../services/sessions/common/sessionsManagement.js';
 import { AgentHostSessionEnumPicker, IAgentHostSessionEnumPickerItem } from './agentHostModePicker.js';
 import { isWellKnownClaudePermissionModeSchema } from './agentHostPermissionPickerDelegate.js';
 
 const CLAUDE_PERMISSION_MODE_LEARN_MORE_URL = 'https://code.claude.com/docs/en/permission-modes#available-modes';
 const LEARN_MORE_VALUE = '__agentHostClaudePermissionModePicker.learnMore__';
 
-function getClaudePermissionModeIcon(value: string | undefined): ThemeIcon | undefined {
+function getPermissionModeIcon(value: string | undefined): ThemeIcon | undefined {
 	switch (value) {
 		case 'default': return Codicon.shield;
 		case 'acceptEdits': return Codicon.edit;
-		case 'plan': return Codicon.lightbulb;
-		case 'auto': return Codicon.sparkle;
 		case 'bypassPermissions': return Codicon.warning;
+		case 'plan': return Codicon.lightbulb;
 		default: return undefined;
 	}
 }
@@ -41,14 +38,13 @@ export class AgentHostClaudePermissionModePicker extends AgentHostSessionEnumPic
 	protected readonly _telemetryId = 'NewChatAgentHostClaudePermissionModePicker';
 
 	constructor(
-		session: IObservable<IActiveSession | undefined>,
 		@IActionWidgetService actionWidgetService: IActionWidgetService,
+		@ISessionsManagementService sessionsManagementService: ISessionsManagementService,
 		@ISessionsProvidersService sessionsProvidersService: ISessionsProvidersService,
 		@ITelemetryService telemetryService: ITelemetryService,
-		@IHoverService hoverService: IHoverService,
 		@IOpenerService private readonly _openerService: IOpenerService,
 	) {
-		super(session, actionWidgetService, sessionsProvidersService, telemetryService, hoverService);
+		super(actionWidgetService, sessionsManagementService, sessionsProvidersService, telemetryService);
 	}
 
 	protected _isWellKnownSchema(schema: SessionConfigPropertySchema): boolean {
@@ -56,11 +52,11 @@ export class AgentHostClaudePermissionModePicker extends AgentHostSessionEnumPic
 	}
 
 	protected _getTriggerIcon(value: string | undefined): ThemeIcon | undefined {
-		return getClaudePermissionModeIcon(value);
+		return getPermissionModeIcon(value);
 	}
 
 	protected _getActionItemIcon(item: IAgentHostSessionEnumPickerItem): ThemeIcon | undefined {
-		return getClaudePermissionModeIcon(item.value);
+		return getPermissionModeIcon(item.value);
 	}
 
 	protected _getTriggerAriaLabel(label: string): string {

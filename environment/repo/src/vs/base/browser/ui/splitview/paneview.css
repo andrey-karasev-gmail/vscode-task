@@ -6,7 +6,6 @@
 .monaco-pane-view {
 	width: 100%;
 	height: 100%;
-	--pane-header-size: 22px;
 }
 
 .monaco-pane-view .pane {
@@ -22,7 +21,7 @@
 }
 
 .monaco-pane-view .pane > .pane-header {
-	height: var(--pane-header-size);
+	height: 22px;
 	font-size: 11px;
 	font-weight: bold;
 	overflow: hidden;
@@ -43,15 +42,11 @@
 .monaco-pane-view .pane.horizontal:not(.expanded) > .pane-header {
 	flex-direction: column;
 	height: 100%;
-	width: var(--pane-header-size);
+	width: 22px;
 }
 
 .monaco-pane-view .pane > .pane-header > .codicon:first-of-type {
 	margin: 0 2px;
-}
-
-.monaco-pane-view .pane > .pane-header.expanded > .codicon:first-of-type {
-	transform: translateY(1px);
 }
 
 .monaco-pane-view .pane.horizontal:not(.expanded) > .pane-header > .codicon:first-of-type {

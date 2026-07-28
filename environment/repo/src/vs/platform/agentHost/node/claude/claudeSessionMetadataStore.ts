@@ -20,13 +20,6 @@ export interface IClaudeSessionOverlay {
 	readonly model?: ModelSelection;
 	readonly permissionMode?: ClaudePermissionMode;
 	readonly agent?: AgentSelection;
-	/**
-	 * Transport the session most recently materialized under (Phase 19).
-	 * Forward-compat only — written at materialize time but NOT read for
-	 * transport resolution in v1 (transport is resolved host-level). Lets a
-	 * future per-session-transport feature land without a data migration.
-	 */
-	readonly transport?: 'proxy' | 'native';
 }
 
 /**
@@ -39,7 +32,6 @@ export interface IClaudeSessionOverlayUpdate {
 	readonly model?: ModelSelection;
 	readonly permissionMode?: ClaudePermissionMode;
 	readonly agent?: AgentSelection | null;
-	readonly transport?: 'proxy' | 'native';
 }
 
 /**
@@ -66,7 +58,6 @@ export class ClaudeSessionMetadataStore {
 	private static readonly KEY_MODEL = 'claude.model';
 	private static readonly KEY_PERMISSION_MODE = 'claude.permissionMode';
 	private static readonly KEY_AGENT = 'claude.agent';
-	private static readonly KEY_TRANSPORT = 'claude.transport';
 
 	constructor(
 		private readonly _provider: AgentProvider,
@@ -99,9 +90,6 @@ export class ClaudeSessionMetadataStore {
 					fields.agent === null ? '' : JSON.stringify({ uri: fields.agent.uri }),
 				));
 			}
-			if (fields.transport) {
-				work.push(db.setMetadata(ClaudeSessionMetadataStore.KEY_TRANSPORT, fields.transport));
-			}
 			await Promise.all(work);
 		} finally {
 			dbRef.dispose();
@@ -121,19 +109,17 @@ export class ClaudeSessionMetadataStore {
 			return {};
 		}
 		try {
-			const [customizationDirectoryRaw, modelRaw, permissionModeRaw, agentRaw, transportRaw] = await Promise.all([
+			const [customizationDirectoryRaw, modelRaw, permissionModeRaw, agentRaw] = await Promise.all([
 				ref.object.getMetadata(ClaudeSessionMetadataStore.KEY_CUSTOMIZATION_DIRECTORY),
 				ref.object.getMetadata(ClaudeSessionMetadataStore.KEY_MODEL),
 				ref.object.getMetadata(ClaudeSessionMetadataStore.KEY_PERMISSION_MODE),
 				ref.object.getMetadata(ClaudeSessionMetadataStore.KEY_AGENT),
-				ref.object.getMetadata(ClaudeSessionMetadataStore.KEY_TRANSPORT),
 			]);
 			return {
 				customizationDirectory: customizationDirectoryRaw ? URI.parse(customizationDirectoryRaw) : undefined,
 				model: parseModelSelection(modelRaw),
 				permissionMode: narrowClaudePermissionMode(permissionModeRaw),
 				agent: parseAgentSelection(agentRaw),
-				transport: transportRaw === 'proxy' || transportRaw === 'native' ? transportRaw : undefined,
 			};
 		} finally {
 			ref.dispose();
@@ -141,19 +127,20 @@ export class ClaudeSessionMetadataStore {
 	}
 
 	/**
-	 * Project an SDK-supplied {@link SDKSessionInfo} onto the platform's
-	 * {@link IAgentSessionMetadata} shape. Pure projection — does not touch
-	 * the DB. The per-session overlay no longer contributes any projected
-	 * field, so it is not read here; the store is still consulted on the
-	 * harness's internal restoration paths (see {@link read}).
+	 * Combine an SDK-supplied {@link SDKSessionInfo} with this store's
+	 * read overlay into the platform's {@link IAgentSessionMetadata} shape.
+	 * Pure projection — does not touch the DB.
 	 */
-	project(entry: SDKSessionInfo): IAgentSessionMetadata {
+	project(entry: SDKSessionInfo, overlay: IClaudeSessionOverlay): IAgentSessionMetadata {
 		return {
 			session: AgentSession.uri(this._provider, entry.sessionId),
 			startTime: entry.createdAt ?? entry.lastModified,
 			modifiedTime: entry.lastModified,
 			summary: entry.customTitle ?? entry.summary,
-			workingDirectories: entry.cwd ? [URI.file(entry.cwd)] : undefined,
+			workingDirectory: entry.cwd ? URI.file(entry.cwd) : undefined,
+			customizationDirectory: overlay.customizationDirectory,
+			model: overlay.model,
+			agent: overlay.agent,
 		};
 	}
 }

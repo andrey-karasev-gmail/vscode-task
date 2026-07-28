@@ -6,7 +6,7 @@
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable, DisposableMap } from '../../../base/common/lifecycle.js';
 import { VSBuffer } from '../../../base/common/buffer.js';
-import { IBrowserViewBounds, IBrowserViewState, IBrowserViewService, IBrowserViewCaptureScreenshotOptions, IBrowserViewFindInPageOptions, BrowserViewCommandId, IBrowserViewOwner, IBrowserViewInfo, IBrowserViewCreatedEvent, IBrowserViewOpenOptions, IBrowserViewCreateOptions, IBrowserViewWindowConfiguration, IBrowserDeviceProfile } from '../common/browserView.js';
+import { IBrowserViewBounds, IBrowserViewState, IBrowserViewService, IBrowserViewCaptureScreenshotOptions, IBrowserViewFindInPageOptions, BrowserViewCommandId, IBrowserViewOwner, IBrowserViewInfo, IBrowserViewCreatedEvent, IBrowserViewOpenOptions, IBrowserViewCreateOptions, IBrowserViewTheme, IBrowserViewConfiguration, IBrowserDeviceProfile } from '../common/browserView.js';
 import { clipboard, Menu, MenuItem } from 'electron';
 import { IEnvironmentMainService } from '../../environment/electron-main/environmentMainService.js';
 import { createDecorator, IInstantiationService } from '../../instantiation/common/instantiation.js';
@@ -15,14 +15,12 @@ import { generateUuid } from '../../../base/common/uuid.js';
 import { IWindowsMainService } from '../../windows/electron-main/windows.js';
 import { BrowserSession } from './browserSession.js';
 import { IApplicationStorageMainService } from '../../storage/electron-main/storageMainService.js';
-import { IPermissionCategoryState } from '../common/browserPermissions.js';
 import { IntegratedBrowserOpenSource, logBrowserOpen } from '../common/browserViewTelemetry.js';
 import { ITelemetryService } from '../../telemetry/common/telemetry.js';
 import { localize } from '../../../nls.js';
 import { INativeHostMainService } from '../../native/electron-main/nativeHostMainService.js';
 import { htmlAttributeEncodeValue } from '../../../base/common/strings.js';
 import { BrowserViewInspectElementId } from './browserViewInspector.js';
-import { equals } from '../../../base/common/objects.js';
 
 export const IBrowserViewMainService = createDecorator<IBrowserViewMainService>('browserViewMainService');
 
@@ -47,13 +45,9 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 	}
 
 	private readonly browserViews = this._register(new DisposableMap<string, BrowserView>());
-
-	/**
-	 * Per-window configuration applied to the browser views that window owns.
-	 * Entries are dropped when the window is destroyed.
-	 */
-	private readonly _windowConfigurations = new Map<number, IBrowserViewWindowConfiguration>();
-	private readonly _windowCloseSubscriptions = this._register(new DisposableMap<number>());
+	private _keybindings: { [commandId: string]: string } = Object.create(null);
+	private _theme: IBrowserViewTheme | undefined;
+	private _configuration: IBrowserViewConfiguration = {};
 
 	private readonly _onDidCreateBrowserView = this._register(new Emitter<IBrowserViewCreatedEvent>());
 	readonly onDidCreateBrowserView: Event<IBrowserViewCreatedEvent> = this._onDidCreateBrowserView.event;
@@ -82,9 +76,8 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		}
 
 		const browserSession = BrowserSession.getOrCreate(
-			this.instantiationService,
 			id,
-			options.sessionOptions,
+			options.scope,
 			this.environmentMainService.workspaceStorageHome,
 			ownerWindow.openedWorkspace?.id
 		);
@@ -206,18 +199,6 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		return this._getBrowserView(id).emulator.onDidChange;
 	}
 
-	onDynamicDidChangeRemoteStatus(id: string) {
-		return this._getBrowserView(id).onDidChangeRemoteStatus;
-	}
-
-	onDynamicDidRequestPermission(id: string) {
-		return this._getBrowserView(id).onDidRequestPermission;
-	}
-
-	onDynamicDidChangePermissions(id: string) {
-		return this._getBrowserView(id).onDidChangePermissions;
-	}
-
 	async getState(id: string): Promise<IBrowserViewState> {
 		return this._getBrowserView(id).getState();
 	}
@@ -310,23 +291,14 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		this._getBrowserView(id).session.history.delete(entryIds);
 	}
 
-	async setPermissions(id: string, origin: string, grants: readonly IPermissionCategoryState[]): Promise<void> {
-		this._getBrowserView(id).session.permissions.set(origin, grants);
-	}
-
-	async selectDevice(id: string, requestId: string, deviceId: string | null): Promise<void> {
-		this._getBrowserView(id).selectDevice(requestId, deviceId);
-	}
-
 	async clearGlobalStorage(): Promise<void> {
-		const browserSession = BrowserSession.getOrCreateGlobal(this.instantiationService);
+		const browserSession = BrowserSession.getOrCreateGlobal();
 		browserSession.connectStorage(this.applicationStorageMainService);
 		await browserSession.clearData();
 	}
 
 	async clearWorkspaceStorage(workspaceId: string): Promise<void> {
 		const browserSession = BrowserSession.getOrCreateWorkspace(
-			this.instantiationService,
 			workspaceId,
 			this.environmentMainService.workspaceStorageHome
 		);
@@ -346,31 +318,21 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		return this._getBrowserView(id).inspector.toggleAreaSelection(enabled);
 	}
 
-	async updateWindowConfiguration(windowId: number, config: IBrowserViewWindowConfiguration): Promise<void> {
-		const oldConfig = this._windowConfigurations.get(windowId);
-		const didThemeChange = !equals(oldConfig?.theme, config.theme);
-		const didProxyChange = !equals(oldConfig?.proxyInfo, config.proxyInfo);
-
-		this._windowConfigurations.set(windowId, config);
-		this._ensureWindowCloseSubscription(windowId);
-
+	async updateTheme(theme: IBrowserViewTheme): Promise<void> {
+		this._theme = theme;
 		for (const [, view] of this.browserViews) {
-			if (view.owner.mainWindowId === windowId) {
-				if (didThemeChange) {
-					view.inspector.setTheme(config.theme);
-				}
-				if (didProxyChange) {
-					view.session.remote.acquire(view.id, config.proxyInfo);
-				}
-				if (typeof config.maxHistoryEntries === 'number') {
-					view.session.history.setMaxEntries(config.maxHistoryEntries);
-				}
-			}
+			view.inspector.setTheme(theme);
 		}
+	}
 
+	async updateTrustedFileRoots(windowId: number, roots: readonly string[]): Promise<void> {
+		this._perWindowTrustedRoots.set(windowId, roots);
+		this._ensureWindowCloseSubscription(windowId);
 		this._recomputeTrustedFileRoots();
 	}
 
+	private readonly _perWindowTrustedRoots = new Map<number, readonly string[]>();
+	private readonly _windowCloseSubscriptions = this._register(new DisposableMap<number>());
 	private _ensureWindowCloseSubscription(windowId: number): void {
 		if (this._windowCloseSubscriptions.has(windowId)) {
 			return;
@@ -382,22 +344,32 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		const onWindowGone = Event.any(window.onDidClose, window.onDidDestroy);
 		this._windowCloseSubscriptions.set(windowId, Event.once(onWindowGone)(() => {
 			this._windowCloseSubscriptions.deleteAndDispose(windowId);
-			if (this._windowConfigurations.delete(windowId)) {
+			if (this._perWindowTrustedRoots.delete(windowId)) {
 				this._recomputeTrustedFileRoots();
 			}
 		}));
 	}
-
 	private _recomputeTrustedFileRoots(): void {
 		const roots = new Set<string>();
-		let trustAllFiles = false;
-		for (const configuration of this._windowConfigurations.values()) {
-			for (const root of configuration.trustedFileRoots) {
+		for (const contribution of this._perWindowTrustedRoots.values()) {
+			for (const root of contribution) {
 				roots.add(root);
 			}
-			trustAllFiles ||= configuration.trustAllFiles;
 		}
-		BrowserSession.setTrustedFileRoots([...roots], trustAllFiles);
+		BrowserSession.setTrustedFileRoots([...roots]);
+	}
+
+	async updateKeybindings(keybindings: { [commandId: string]: string }): Promise<void> {
+		this._keybindings = keybindings;
+	}
+
+	async updateConfiguration(config: IBrowserViewConfiguration): Promise<void> {
+		this._configuration = config;
+		if (typeof config.maxHistoryEntries === 'number') {
+			for (const [, view] of this.browserViews) {
+				view.session.history.setMaxEntries(config.maxHistoryEntries);
+			}
+		}
 	}
 
 	/**
@@ -409,13 +381,9 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		}
 
 		browserSession.connectStorage(this.applicationStorageMainService);
-		const windowConfiguration = this._windowConfigurations.get(owner.mainWindowId);
-		if (typeof windowConfiguration?.maxHistoryEntries === 'number') {
-			browserSession.history.setMaxEntries(windowConfiguration.maxHistoryEntries);
+		if (typeof this._configuration.maxHistoryEntries === 'number') {
+			browserSession.history.setMaxEntries(this._configuration.maxHistoryEntries);
 		}
-
-		// Hold a ref to the tunnel proxy for as long as this view is alive.
-		browserSession.remote.acquire(id, windowConfiguration?.proxyInfo);
 
 		const view = this.instantiationService.createInstance(
 			BrowserView,
@@ -442,12 +410,11 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 			options
 		);
 		this.browserViews.set(id, view);
-		if (windowConfiguration?.theme) {
-			view.inspector.setTheme(windowConfiguration.theme);
+		if (this._theme) {
+			view.inspector.setTheme(this._theme);
 		}
 
 		Event.once(view.onDidClose)(() => {
-			browserSession.remote.release(id);
 			this.browserViews.deleteAndDispose(id);
 		});
 
@@ -469,7 +436,7 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 		}
 	): Promise<BrowserView> {
 		const targetId = generateUuid();
-		const view = this.createBrowserView(targetId, owner, session || BrowserSession.getOrCreateEphemeral(this.instantiationService, targetId));
+		const view = this.createBrowserView(targetId, owner, session || BrowserSession.getOrCreateEphemeral(targetId));
 
 		if (url) {
 			void view.loadURL(url).catch(() => { });
@@ -497,8 +464,7 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 			return;
 		}
 
-		const windowConfiguration = this._windowConfigurations.get(view.owner.mainWindowId);
-		const inspectTarget = windowConfiguration?.aiFeaturesDisabled
+		const inspectTarget = this._configuration.aiFeaturesDisabled
 			? undefined
 			: params.frame && await view.inspector.getElementHandle(BrowserViewInspectElementId.ContextMenuTarget, params.frame);
 		const menu = new Menu();
@@ -571,20 +537,20 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 			if (webContents.navigationHistory.canGoBack()) {
 				menu.append(new MenuItem({
 					label: localize('browser.contextMenu.back', 'Back'),
-					accelerator: windowConfiguration?.keybindings[BrowserViewCommandId.GoBack],
+					accelerator: this._keybindings[BrowserViewCommandId.GoBack],
 					click: () => webContents.navigationHistory.goBack()
 				}));
 			}
 			if (webContents.navigationHistory.canGoForward()) {
 				menu.append(new MenuItem({
 					label: localize('browser.contextMenu.forward', 'Forward'),
-					accelerator: windowConfiguration?.keybindings[BrowserViewCommandId.GoForward],
+					accelerator: this._keybindings[BrowserViewCommandId.GoForward],
 					click: () => webContents.navigationHistory.goForward()
 				}));
 			}
 			menu.append(new MenuItem({
 				label: localize('browser.contextMenu.reload', 'Reload'),
-				accelerator: windowConfiguration?.keybindings[BrowserViewCommandId.Reload],
+				accelerator: this._keybindings[BrowserViewCommandId.Reload],
 				click: () => webContents.reload()
 			}));
 		}

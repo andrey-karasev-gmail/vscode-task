@@ -9,14 +9,12 @@ import { LogLevel, type ILogService } from '../../../log/common/log.js';
 import type { AgentSignal } from '../../common/agentService.js';
 import { ActionType } from '../../common/state/sessionActions.js';
 import { ResponsePartKind, ToolResultContentType, type ToolResultContent, type ToolResultFileEditContent } from '../../common/state/sessionState.js';
-import { extractForwardedErrorInfo } from '../shared/forwardedChatError.js';
 import { buildTopLevelSubagentReadyAction, emitInnerAssistantSignals, mapSubagentSystemMessage, SUBAGENT_SPAWNING_TOOL_NAMES, tagWithParent } from './claudeSubagentSignals.js';
 import type { SubagentRegistry } from './claudeSubagentRegistry.js';
 import { stripClientToolNamePrefix, hasClientToolNamePrefix } from './clientTools/claudeClientToolMcpServer.js';
 import { buildClaudeToolMeta, getClaudePastTenseMessage, getClaudeToolDisplayName } from './claudeToolDisplay.js';
-import { claudeToolDenialCode } from './claudeToolDenial.js';
 import { ClaudeToolCallRegistry } from './claudeToolCallRegistry.js';
-import { ToolCallConfirmationReason, ToolCallContributorKind, type StringOrMarkdown } from '../../common/state/protocol/state.js';
+import { ToolCallConfirmationReason, type StringOrMarkdown } from '../../common/state/protocol/state.js';
 
 /**
  * Cross-call state for {@link mapSDKMessageToAgentSignals}. One instance
@@ -146,7 +144,7 @@ export class ClaudeMapperState {
 	/**
 	 * Phase 8 — stash a {@link ToolResultFileEditContent} produced by
 	 * `ClaudeAgentSession._observeUserMessage` so the synchronous mapper
-	 * can append it to the matching `ChatToolCallComplete` action.
+	 * can append it to the matching `SessionToolCallComplete` action.
 	 */
 	cacheFileEdit(toolUseId: string, content: ToolResultFileEditContent): void {
 		this._completedFileEdits.set(toolUseId, content);
@@ -194,34 +192,33 @@ export class ClaudeMapperState {
  * Phase 6 emissions (text / thinking / usage / turn complete) are
  * unchanged and stateless. Phase 7 adds:
  *
- * - {@link ActionType.ChatToolCallStart} on
+ * - {@link ActionType.SessionToolCallStart} on
  *   `content_block_start` with a `tool_use` block.
- * - {@link ActionType.ChatToolCallDelta} on `content_block_delta`
+ * - {@link ActionType.SessionToolCallDelta} on `content_block_delta`
  *   with an `input_json_delta`.
- * - {@link ActionType.ChatToolCallComplete} on a synthetic `user`
+ * - {@link ActionType.SessionToolCallComplete} on a synthetic `user`
  *   message whose `message.content` includes a `tool_result` block —
  *   the originating `turnId` is recovered from {@link ClaudeMapperState}
  *   so the action lands on the correct turn even when the result
  *   arrives in a later message.
  *
- * Reducer ordering invariant: `ChatResponsePart` MUST precede the
- * first `ChatDelta` / `ChatReasoning` for that part id (see
+ * Reducer ordering invariant: `SessionResponsePart` MUST precede the
+ * first `SessionDelta` / `SessionReasoning` for that part id (see
  * `actions.ts:233, 540`). The same holds for tool calls
- * (`ChatToolCallStart` precedes `ChatToolCallDelta` and
- * `ChatToolCallComplete`). The SDK protocol orders
+ * (`SessionToolCallStart` precedes `SessionToolCallDelta` and
+ * `SessionToolCallComplete`). The SDK protocol orders
  * `content_block_start` before any delta at the same index, and
  * `tool_result` cannot arrive before its matching `tool_use`, so the
  * invariant holds by construction.
  */
 export function mapSDKMessageToAgentSignals(
 	message: SDKMessage,
-	chat: URI,
+	session: URI,
 	turnId: string,
 	state: ClaudeMapperState,
 	logService: ILogService,
 	registry: SubagentRegistry,
-	clientToolOwner?: (toolName: string) => string | undefined,
-	turnDuration?: number,
+	clientId?: string,
 ): AgentSignal[] {
 	if (logService.getLevel() <= LogLevel.Trace) {
 		try {
@@ -234,31 +231,31 @@ export function mapSDKMessageToAgentSignals(
 	switch (message.type) {
 		case 'stream_event':
 			return tagWithParent(
-				mapStreamEvent(message.event, chat, turnId, state, logService, message.parent_tool_use_id, registry, clientToolOwner),
-				chat,
+				mapStreamEvent(message.event, session, turnId, state, logService, message.parent_tool_use_id, registry, clientId),
+				session,
 				message.parent_tool_use_id,
 				registry,
 			);
 		case 'result':
-			return mapResult(message, chat, turnId, turnDuration, state, logService, registry);
+			return mapResult(message, session, turnId, state, logService, registry);
 		case 'assistant':
 			return tagWithParent(
-				mapAssistantCanonical(message, chat, turnId, state, message.parent_tool_use_id, registry),
-				chat,
+				mapAssistantCanonical(message, session, turnId, state, message.parent_tool_use_id, registry),
+				session,
 				message.parent_tool_use_id,
 				registry,
 			);
 		case 'user':
 			return tagWithParent(
-				mapUserMessage(message, chat, state, logService, registry),
-				chat,
+				mapUserMessage(message, session, state, logService, registry),
+				session,
 				message.parent_tool_use_id,
 				registry,
 			);
 		default:
 			// Phase 12 step 7 — system subtypes for subagent task discrimination.
 			if (message.type === 'system') {
-				return mapSubagentSystemMessage(message, chat, registry);
+				return mapSubagentSystemMessage(message, session, registry);
 			}
 			return [];
 	}
@@ -270,7 +267,7 @@ export function mapSDKMessageToAgentSignals(
  * **Top-level (`parent_tool_use_id === null`)**: the SDK delivered each
  * block via `stream_event` partials and `mapStreamEvent` emitted the
  * matching signals, so most blocks here are no-ops. **Exception**: for
- * Task/Agent tool_use blocks we synthesise a `ChatToolCallReady`
+ * Task/Agent tool_use blocks we synthesise a `SessionToolCallReady`
  * (via {@link buildTopLevelSubagentReadyAction}) because the SDK skips
  * `canUseTool` for them and the parent tool would otherwise stay in
  * `Streaming` — see that function's JSDoc.
@@ -286,7 +283,7 @@ export function mapSDKMessageToAgentSignals(
  */
 function mapAssistantCanonical(
 	message: Extract<SDKMessage, { type: 'assistant' }>,
-	chat: URI,
+	session: URI,
 	turnId: string,
 	state: ClaudeMapperState,
 	parentToolUseId: string | null,
@@ -298,18 +295,18 @@ function mapAssistantCanonical(
 			if (block.type !== 'tool_use' || !SUBAGENT_SPAWNING_TOOL_NAMES.has(block.name)) {
 				continue;
 			}
-			top.push(buildTopLevelSubagentReadyAction(block, chat, turnId, registry));
+			top.push(buildTopLevelSubagentReadyAction(block, session, turnId, registry));
 		}
 		return top;
 	}
-	return emitInnerAssistantSignals(message, chat, turnId, state, parentToolUseId, registry);
+	return emitInnerAssistantSignals(message, session, turnId, state, parentToolUseId, registry);
 }
 
 /**
  * Handle synthetic `user` messages whose `message.content` carries
  * `tool_result` blocks. The SDK delivers these as the response to a
  * prior `tool_use`. Per Phase 7 S3.3.4, each such block emits a
- * {@link ActionType.ChatToolCallComplete} action targeting the turn
+ * {@link ActionType.SessionToolCallComplete} action targeting the turn
  * that owned the original `tool_use`.
  *
  * Cross-message linkage is via {@link ClaudeMapperState.lookupToolCall};
@@ -318,7 +315,7 @@ function mapAssistantCanonical(
  */
 function mapUserMessage(
 	message: Extract<SDKMessage, { type: 'user' }>,
-	chat: URI,
+	session: URI,
 	state: ClaudeMapperState,
 	logService: ILogService,
 	registry: SubagentRegistry,
@@ -345,29 +342,20 @@ function mapUserMessage(
 			content.push(fileEdit);
 		}
 		const info = state.toolCalls.lookup(block.tool_use_id)?.info;
-		const resultText = content
-			.filter((c): c is { type: ToolResultContentType.Text; text: string } => c.type === ToolResultContentType.Text)
-			.map(c => c.text)
-			.join('\n');
 		const pastTenseMessage: StringOrMarkdown = info
-			? getClaudePastTenseMessage(info.toolName, info.displayName, info.parsedInput, !isError, resultText)
+			? getClaudePastTenseMessage(info.toolName, info.displayName, info.parsedInput, !isError)
 			: `${getClaudeToolDisplayName(tracked.toolName)} finished`;
-		// A denied/cancelled tool surfaces as an `is_error` result whose content
-		// is the deny `message` we returned from `canUseTool`; classify it so the
-		// telemetry reports `userCancelled` rather than a generic error.
-		const denialCode = isError ? claudeToolDenialCode(resultText) : undefined;
 		signals.push({
 			kind: 'action',
-			resource: chat,
+			session,
 			action: {
-				type: ActionType.ChatToolCallComplete,
+				type: ActionType.SessionToolCallComplete,
 				turnId: tracked.turnId,
 				toolCallId: block.tool_use_id,
 				result: {
 					success: !isError,
 					pastTenseMessage,
 					content: content.length > 0 ? content : undefined,
-					...(denialCode ? { error: { message: resultText, code: denialCode } } : {}),
 				},
 			},
 		});
@@ -380,7 +368,7 @@ function mapUserMessage(
 		if (spawn && !spawn.background && spawn.markCompleted()) {
 			signals.push({
 				kind: 'subagent_completed',
-				chat,
+				session,
 				toolCallId: block.tool_use_id,
 			});
 			registry.removeSpawn(block.tool_use_id);
@@ -424,7 +412,6 @@ function mapResult(
 	message: Extract<SDKMessage, { type: 'result' }>,
 	session: URI,
 	turnId: string,
-	turnDuration: number | undefined,
 	state: ClaudeMapperState,
 	logService: ILogService,
 	registry: SubagentRegistry,
@@ -435,17 +422,11 @@ function mapResult(
 		// reported model. Phase 6 turns are single-model; multi-model
 		// attribution is a Phase 7+ concern.
 		const modelKey = Object.keys(message.modelUsage)[0];
-		// Per-turn credits are deliberately NOT derived from
-		// `total_cost_usd`: that is the SDK's Anthropic-list-price USD
-		// estimate, not what CAPI actually bills. Real Copilot credits come
-		// from CAPI's `copilot_usage.total_nano_aiu`, which the proxy
-		// captures and `ClaudeAgentSession` attaches to this action as
-		// `_meta.copilotUsage.totalNanoAiu` (the key the workbench reads).
 		signals.push({
 			kind: 'action',
-			resource: session,
+			session,
 			action: {
-				type: ActionType.ChatUsage,
+				type: ActionType.SessionUsage,
 				turnId,
 				usage: {
 					inputTokens: message.usage.input_tokens,
@@ -456,30 +437,7 @@ function mapResult(
 			},
 		});
 	}
-
-	// Surface execution errors (e.g. an upstream CAPI failure relayed by the
-	// proxy) as a ChatError so the turn renders an error instead of
-	// completing empty. Mirrors the Copilot Chat extension's
-	// `handleResultMessage`. The proxy embeds a `VSCODE_PROXY_ERROR` marker in
-	// the error text, which we decode into `_meta` for rich, localized
-	// messaging (rate limit, quota + upgrade affordance, etc.).
-	const errorText = getResultErrorText(message);
-	if (errorText !== undefined) {
-		signals.push({
-			kind: 'action',
-			resource: session,
-			action: {
-				type: ActionType.ChatError,
-				turnId,
-				duration: typeof turnDuration === 'number' && Number.isFinite(turnDuration) ? Math.max(0, turnDuration) : 0,
-				error: {
-					errorType: message.subtype,
-					...extractForwardedErrorInfo(errorText),
-				},
-			},
-		});
-	}
-	// `ChatTurnComplete` is emitted by the session via
+	// `SessionTurnComplete` is emitted by the session via
 	// `ClaudeSdkPipeline.onTurnComplete`, NOT here. The pipeline knows
 	// when the protocol Turn is truly done (queue fully drained vs an
 	// intermediate result during a steering preempt — CONTEXT.md M10);
@@ -494,30 +452,15 @@ function mapResult(
 	return signals;
 }
 
-/**
- * Extracts the error text from an SDK result message for the error subtypes
- * the proxy can relay. Mirrors the Copilot Chat extension's
- * `getResultErrorText`.
- */
-function getResultErrorText(message: Extract<SDKMessage, { type: 'result' }>): string | undefined {
-	if (message.subtype === 'success') {
-		return message.is_error ? message.result : undefined;
-	}
-	if (message.subtype === 'error_during_execution') {
-		return message.errors?.join('\n');
-	}
-	return undefined;
-}
-
 function mapStreamEvent(
 	event: Extract<SDKMessage, { type: 'stream_event' }>['event'],
-	chat: URI,
+	session: URI,
 	turnId: string,
 	state: ClaudeMapperState,
 	logService: ILogService,
 	parentToolUseId: string | null,
 	registry: SubagentRegistry,
-	clientToolOwner: ((toolName: string) => string | undefined) | undefined,
+	clientId: string | undefined,
 ): AgentSignal[] {
 	switch (event.type) {
 		case 'message_start':
@@ -529,9 +472,9 @@ function mapStreamEvent(
 			if (block.type === 'text') {
 				return [{
 					kind: 'action',
-					resource: chat,
+					session,
 					action: {
-						type: ActionType.ChatResponsePart,
+						type: ActionType.SessionResponsePart,
 						turnId,
 						part: {
 							kind: ResponsePartKind.Markdown,
@@ -544,9 +487,9 @@ function mapStreamEvent(
 			if (block.type === 'thinking') {
 				return [{
 					kind: 'action',
-					resource: chat,
+					session,
 					action: {
-						type: ActionType.ChatResponsePart,
+						type: ActionType.SessionResponsePart,
 						turnId,
 						part: {
 							kind: ResponsePartKind.Reasoning,
@@ -562,8 +505,8 @@ function mapStreamEvent(
 				// in-process MCP tools to the model with that prefix, but
 				// the workbench's registered client-tool list (and the
 				// MCP handler's closure) use the unprefixed name. Without
-				// normalizing at the seam, `ChatToolCallReady` /
-				// `ChatToolCallComplete` would carry the prefixed name
+				// normalizing at the seam, `SessionToolCallReady` /
+				// `SessionToolCallComplete` would carry the prefixed name
 				// and the workbench would never recognize them as client
 				// tools. SDK-owned tools (Read, Write, Bash, etc.) and
 				// subagent spawn tools pass through unchanged because
@@ -594,17 +537,17 @@ function mapStreamEvent(
 				// produced by `buildClaudeToolMeta` because
 				// `getClaudeToolKind('Task') === 'subagent'`.
 				const meta = buildClaudeToolMeta(toolName);
-				const toolClientId = isClientTool ? clientToolOwner?.(toolName) : undefined;
+				const toolClientId = isClientTool ? clientId : undefined;
 				return [{
 					kind: 'action',
-					resource: chat,
+					session,
 					action: {
-						type: ActionType.ChatToolCallStart,
+						type: ActionType.SessionToolCallStart,
 						turnId,
 						toolCallId: block.id,
 						toolName,
 						displayName: getClaudeToolDisplayName(toolName),
-						...(toolClientId ? { contributor: { kind: ToolCallContributorKind.Client, clientId: toolClientId } } : {}),
+						...(toolClientId ? { toolClientId } : {}),
 						...(meta ? { _meta: meta } : {}),
 					},
 				}];
@@ -616,9 +559,9 @@ function mapStreamEvent(
 			if (event.delta.type === 'text_delta') {
 				return [{
 					kind: 'action',
-					resource: chat,
+					session,
 					action: {
-						type: ActionType.ChatDelta,
+						type: ActionType.SessionDelta,
 						turnId,
 						partId: makeContentBlockPartId(turnId, state, event.index, logService),
 						content: event.delta.text,
@@ -628,9 +571,9 @@ function mapStreamEvent(
 			if (event.delta.type === 'thinking_delta') {
 				return [{
 					kind: 'action',
-					resource: chat,
+					session,
 					action: {
-						type: ActionType.ChatReasoning,
+						type: ActionType.SessionReasoning,
 						turnId,
 						partId: makeContentBlockPartId(turnId, state, event.index, logService),
 						content: event.delta.thinking,
@@ -646,9 +589,9 @@ function mapStreamEvent(
 				state.appendToolBlockInputDelta(event.index, event.delta.partial_json);
 				return [{
 					kind: 'action',
-					resource: chat,
+					session,
 					action: {
-						type: ActionType.ChatToolCallDelta,
+						type: ActionType.SessionToolCallDelta,
 						turnId,
 						toolCallId: tracked.toolUseId,
 						content: event.delta.partial_json,
@@ -673,9 +616,9 @@ function mapStreamEvent(
 			const meta = buildClaudeToolMeta(tracked.toolName);
 			return [{
 				kind: 'action',
-				resource: chat,
+				session,
 				action: {
-					type: ActionType.ChatToolCallReady,
+					type: ActionType.SessionToolCallReady,
 					turnId,
 					toolCallId: tracked.toolUseId,
 					invocationMessage: info.invocationMessage,
@@ -723,3 +666,4 @@ function makeContentBlockPartId(
 	}
 	return `${turnId}#${messageId}#${index}`;
 }
+

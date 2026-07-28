@@ -12,25 +12,44 @@ import { comparePaths } from '../../../../base/common/comparers.js';
 import { isIChatSessionFileChange2 } from '../../../../workbench/contrib/chat/common/chatSessionsService.js';
 import { IMultiDiffSourceResolver, IMultiDiffSourceResolverService, IResolvedMultiDiffSource, MultiDiffEditorItem } from '../../../../workbench/contrib/multiDiffEditor/browser/multiDiffSourceResolverService.js';
 import { ISessionFileChange } from '../../../services/sessions/common/session.js';
-import { IChangesViewService } from '../common/changesViewService.js';
-import { ISessionChangesService } from './sessionChangesService.js';
-import { RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+import { ChangesViewModel } from './changesViewModel.js';
+
+const CHANGES_MULTI_DIFF_SOURCE_SCHEME = 'changes-multi-diff-source';
+
+interface ChangesMultiDiffUriFields {
+	readonly sessionResource: string;
+}
 
 /**
- * Global context key holding the URIs (as strings) of every file the user has
- * marked as reviewed in the active session. Combined with
- * {@link SessionChangesFileResourceContext} via the `in` / `not in` operators,
- * file toolbar menu items can toggle between "Mark as Reviewed" and
- * "Unmark as Reviewed".
+ * Build the multi-diff source URI for a session. The URI is used to identify
+ * the multi-diff editor so subsequent opens with the same session reuse the
+ * same input while the resource list updates reactively.
  */
-export const SessionChangesReviewedFilesContext = new RawContextKey<string[]>('sessions.changesReviewedFiles', []);
+export function getChangesMultiDiffSourceUri(sessionResource: URI): URI {
+	return URI.from({
+		scheme: CHANGES_MULTI_DIFF_SOURCE_SCHEME,
+		query: JSON.stringify({ sessionResource: sessionResource.toString() } satisfies ChangesMultiDiffUriFields),
+	});
+}
 
-/**
- * Per-file context key set on each entry in the changes multi-diff editor.
- * Holds the URI (as a string) of the file shown in that diff row, so it can be
- * tested for membership in {@link SessionChangesReviewedFilesContext}.
- */
-export const SessionChangesFileResourceContext = new RawContextKey<string>('sessions.changesFileResource', undefined);
+function parseUri(uri: URI): { sessionResource: URI } | undefined {
+	if (uri.scheme !== CHANGES_MULTI_DIFF_SOURCE_SCHEME) {
+		return undefined;
+	}
+
+	let query: ChangesMultiDiffUriFields;
+	try {
+		query = JSON.parse(uri.query) as ChangesMultiDiffUriFields;
+	} catch {
+		return undefined;
+	}
+
+	if (typeof query !== 'object' || query === null || typeof query.sessionResource !== 'string') {
+		return undefined;
+	}
+
+	return { sessionResource: URI.parse(query.sessionResource) };
+}
 
 function compareChanges(a: ISessionFileChange, b: ISessionFileChange): number {
 	const aPath = isIChatSessionFileChange2(a) ? a.uri.fsPath : a.modifiedUri.fsPath;
@@ -41,34 +60,33 @@ function compareChanges(a: ISessionFileChange, b: ISessionFileChange): number {
 export class ChangesMultiDiffSourceResolver extends Disposable implements IMultiDiffSourceResolver {
 
 	constructor(
-		@IChangesViewService private readonly changesViewService: IChangesViewService,
-		@IMultiDiffSourceResolverService multiDiffSourceResolverService: IMultiDiffSourceResolverService,
-		@ISessionChangesService private readonly _sessionChangesService: ISessionChangesService,
+		private readonly _viewModel: ChangesViewModel,
+		@IMultiDiffSourceResolverService multiDiffSourceResolverService: IMultiDiffSourceResolverService
 	) {
 		super();
 		this._register(multiDiffSourceResolverService.registerResolver(this));
 	}
 
 	canHandleUri(uri: URI): boolean {
-		return this._sessionChangesService.getSessionResource(uri) !== undefined;
+		return parseUri(uri) !== undefined;
 	}
 
 	async resolveDiffSource(uri: URI): Promise<IResolvedMultiDiffSource> {
-		const sessionResource = this._sessionChangesService.getSessionResource(uri)!;
+		const parsed = parseUri(uri)!;
 
 		const changesObs = derivedObservableWithCache<readonly ISessionFileChange[]>({
 			owner: this,
 		}, (reader, lastValue) => {
-			if (this.changesViewService.activeSessionLoadingObs.read(reader)) {
+			if (this._viewModel.activeSessionIsLoadingObs.read(reader)) {
 				return lastValue ?? [];
 			}
 
-			const activeSessionResource = this.changesViewService.activeSessionResourceObs.read(reader);
-			if (!activeSessionResource || !isEqual(activeSessionResource, sessionResource)) {
+			const activeSessionResource = this._viewModel.activeSessionResourceObs.read(reader);
+			if (!activeSessionResource || !isEqual(activeSessionResource, parsed.sessionResource)) {
 				return lastValue ?? [];
 			}
 
-			return this.changesViewService.activeSessionChangesObs.read(reader);
+			return this._viewModel.activeSessionChangesObs.read(reader);
 		});
 
 		const resourcesObs = derivedOpts<readonly MultiDiffEditorItem[]>({
@@ -79,9 +97,7 @@ export class ChangesMultiDiffSourceResolver extends Disposable implements IMulti
 		}, reader => {
 			const changes = changesObs.read(reader);
 			return [...changes].sort(compareChanges).map(change =>
-				new MultiDiffEditorItem(change.originalUri, change.modifiedUri, change.modifiedUri, undefined, {
-					[SessionChangesFileResourceContext.key]: change.modifiedUri?.toString() ?? change.originalUri?.toString() ?? '',
-				}));
+				new MultiDiffEditorItem(change.originalUri, change.modifiedUri, change.modifiedUri));
 		});
 
 		return { resources: new ValueWithChangeEventFromObservable(resourcesObs) };

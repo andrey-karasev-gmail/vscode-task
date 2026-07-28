@@ -167,10 +167,10 @@ export class ReleaseNotesManager extends Disposable {
 				const keybinding = this._keybindingService.lookupKeybinding(kb);
 
 				if (!keybinding) {
-					return kb;
+					return unassigned;
 				}
 
-				return keybinding.getLabel() || kb;
+				return keybinding.getLabel() || unassigned;
 			};
 
 			const kbstyle = (match: string, kb: string) => {

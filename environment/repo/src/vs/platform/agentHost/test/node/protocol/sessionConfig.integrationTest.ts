@@ -13,14 +13,12 @@ import { PROTOCOL_VERSION } from '../../../common/state/protocol/version/registr
 import { ROOT_STATE_URI, type SessionState } from '../../../common/state/sessionState.js';
 import {
 	getActionEnvelope,
-	getAgentHostE2ETestTimeout,
 	isActionNotification,
 	IServerHandle,
 	nextSessionUri,
 	startServer,
-	stopServer,
 	TestProtocolClient,
-} from '../serverIntegrationTestHelpers.js';
+} from './testHelpers.js';
 
 suite('Protocol WebSocket - Session Config', function () {
 
@@ -28,13 +26,12 @@ suite('Protocol WebSocket - Session Config', function () {
 	let client: TestProtocolClient;
 
 	suiteSetup(async function () {
-		this.timeout(getAgentHostE2ETestTimeout(15_000, 60_000));
+		this.timeout(15_000);
 		server = await startServer();
 	});
 
-	suiteTeardown(async function () {
-		this.timeout(getAgentHostE2ETestTimeout(20_000, 50_000));
-		await stopServer(server);
+	suiteTeardown(function () {
+		server.process.kill();
 	});
 
 	setup(async function () {
@@ -100,7 +97,7 @@ suite('Protocol WebSocket - Session Config', function () {
 		await client.call('createSession', {
 			channel: nextSessionUri(),
 			provider: 'mock',
-			workingDirectories: [URI.file('/mock/workspace').toString()],
+			workingDirectory: URI.file('/mock/workspace').toString(),
 			config,
 		});
 
@@ -167,7 +164,7 @@ suite('Protocol WebSocket - Session Config persistence across restarts', functio
 	});
 
 	test('persisted config values are restored on subscribe after server restart', async function () {
-		this.timeout(getAgentHostE2ETestTimeout(30_000, 120_000));
+		this.timeout(30_000);
 
 		const initialConfig = { isolation: 'worktree', branch: 'main' };
 		const updatedBranch = 'release';
@@ -183,7 +180,7 @@ suite('Protocol WebSocket - Session Config persistence across restarts', functio
 			await client1.call('createSession', {
 				channel: nextSessionUri(),
 				provider: 'mock',
-				workingDirectories: [URI.file('/mock/workspace').toString()],
+				workingDirectory: URI.file('/mock/workspace').toString(),
 				config: initialConfig,
 			});
 			const addedNotif = await client1.waitForNotification(n =>
@@ -208,7 +205,14 @@ suite('Protocol WebSocket - Session Config persistence across restarts', functio
 
 			client1.close();
 		} finally {
-			await stopServer(server1);
+			// Trigger graceful shutdown by closing stdin rather than sending
+			// SIGTERM — on Windows, `child.kill()` (SIGTERM) unconditionally
+			// terminates the process without invoking the shutdown handler,
+			// so in-flight `setMetadata` writes never reach SQLite. Closing
+			// stdin fires `process.stdin.on('end', shutdown)` in the server
+			// on every platform.
+			server1.process.stdin!.end();
+			await new Promise<void>(resolve => server1.process.once('exit', () => resolve()));
 		}
 
 		// ---- Phase 2: restart server, subscribe, verify restored config ----
@@ -238,7 +242,8 @@ suite('Protocol WebSocket - Session Config persistence across restarts', functio
 
 			client2.close();
 		} finally {
-			await stopServer(server2);
+			server2.process.stdin!.end();
+			await new Promise<void>(resolve => server2.process.once('exit', () => resolve()));
 		}
 	});
 });

@@ -37,8 +37,7 @@ https://experimentation.visualstudio.com/Analysis%20and%20Experimentation/_git/A
 "X-VSCode-TargetPopulation": "targetpopulation",
 "X-VSCode-Language": "language",
 "X-VSCode-Platform": "platform",
-"X-VSCode-ReleaseDate": "releasedate",
-"X-VSCode-WindowKind": "windowkind"
+"X-VSCode-ReleaseDate": "releasedate"
 */
 export enum Filters {
 	/**
@@ -101,16 +100,6 @@ export enum Filters {
 	 * The release/build date of VS Code (UTC) in the format yyyymmddHH.
 	 */
 	ReleaseDate = 'X-VSCode-ReleaseDate',
-
-	/**
-	 * The kind of window VS Code is running in (`editor` or `agents`).
-	 */
-	WindowKind = 'X-VSCode-WindowKind',
-}
-
-export const enum WindowKind {
-	Editor = 'editor',
-	Agents = 'agents',
 }
 
 export class AssignmentFilterProvider implements IExperimentationFilterProvider {
@@ -120,8 +109,7 @@ export class AssignmentFilterProvider implements IExperimentationFilterProvider 
 		private machineId: string,
 		private devDeviceId: string,
 		private targetPopulation: TargetPopulation,
-		private releaseDate: string,
-		private windowKind: WindowKind
+		private releaseDate: string
 	) { }
 
 	/**
@@ -160,8 +148,6 @@ export class AssignmentFilterProvider implements IExperimentationFilterProvider 
 				return platform.PlatformToString(platform.platform);
 			case Filters.ReleaseDate:
 				return AssignmentFilterProvider.formatReleaseDate(this.releaseDate);
-			case Filters.WindowKind:
-				return this.windowKind;
 			default:
 				return '';
 		}

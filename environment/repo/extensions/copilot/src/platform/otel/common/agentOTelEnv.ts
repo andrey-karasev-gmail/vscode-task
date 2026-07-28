@@ -14,10 +14,7 @@ import type { OTelConfig } from './otelConfig';
  * and the terminal CLI session (spread into `TerminalOptions.env`).
  */
 export function deriveCopilotCliOTelEnv(config: OTelConfig, env: Record<string, string | undefined> = process.env): Record<string, string> {
-	// Only forward to subprocess when the user explicitly opted in. In db-only
-	// mode the in-process SDK uses NoopSpanExporter; the subprocess has no DB
-	// exporter and would silently export to the OTLP endpoint.
-	if (!config.enabled || !config.enabledExplicitly) {
+	if (!config.enabled) {
 		return {};
 	}
 
@@ -54,9 +51,7 @@ export function deriveCopilotCliOTelEnv(config: OTelConfig, env: Record<string, 
  * Only sets variables not already present in `process.env`.
  */
 export function deriveClaudeOTelEnv(config: OTelConfig, env: Record<string, string | undefined> = process.env): Record<string, string> {
-	// See `deriveCopilotCliOTelEnv`: gate on `enabledExplicitly` so db-only
-	// mode doesn't leak the OTLP endpoint to the subprocess.
-	if (!config.enabled || !config.enabledExplicitly) {
+	if (!config.enabled) {
 		return {};
 	}
 
@@ -75,7 +70,7 @@ export function deriveClaudeOTelEnv(config: OTelConfig, env: Record<string, stri
 		result['OTEL_EXPORTER_OTLP_ENDPOINT'] = config.otlpEndpoint;
 	}
 	if (!env['OTEL_EXPORTER_OTLP_PROTOCOL']) {
-		result['OTEL_EXPORTER_OTLP_PROTOCOL'] = config.otlpProtocol;
+		result['OTEL_EXPORTER_OTLP_PROTOCOL'] = config.otlpProtocol === 'grpc' ? 'grpc' : 'http/json';
 	}
 	if (config.captureContent) {
 		if (!env['OTEL_LOG_USER_PROMPTS']) {

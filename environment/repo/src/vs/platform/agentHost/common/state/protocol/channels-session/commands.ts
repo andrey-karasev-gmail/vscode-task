@@ -8,8 +8,8 @@
 
 import type { URI } from '../common/state.js';
 import type { BaseParams } from '../common/commands.js';
-import type { SessionActiveClient } from './state.js';
-import type { MessageAttachment } from '../channels-chat/state.js';
+import type { ModelSelection } from '../channels-root/state.js';
+import type { Turn, SessionActiveClient, MessageAttachment, AgentSelection } from './state.js';
 
 // ─── createSession ───────────────────────────────────────────────────────────
 
@@ -32,7 +32,7 @@ import type { MessageAttachment } from '../channels-chat/state.js';
  * ```jsonc
  * // Client → Server
  * { "jsonrpc": "2.0", "id": 2, "method": "createSession",
- *   "params": { "channel": "ahp-session:/<uuid>", "provider": "copilot" } }
+ *   "params": { "channel": "ahp-session:/<uuid>", "provider": "copilot", "model": "gpt-4o" } }
  *
  * // Server → Client (success)
  * { "jsonrpc": "2.0", "id": 2, "result": null }
@@ -63,24 +63,16 @@ export interface CreateSessionParams extends BaseParams {
 	channel: URI;
 	/** Agent provider ID */
 	provider?: string;
+	/** Model selection (ID and optional model-specific configuration) */
+	model?: ModelSelection;
 	/**
-	 * The working directories the session's agent is granted tool access to.
-	 * A session may span multiple directories; they are equal peers except when
-	 * the agent advertises
-	 * {@link MultipleWorkingDirectoriesCapability.immutablePrimary} (in which case
-	 * the first entry is a fixed process root).
+	 * Initial custom agent selection for the new session.
 	 *
-	 * A client MUST NOT supply more than one entry unless the agent advertises
-	 * {@link AgentCapabilities.multipleWorkingDirectories}; a server without that
-	 * capability treats only the first entry as the session's working directory
-	 * and ignores the rest. Dispatch `session/workingDirectorySet` /
-	 * `session/workingDirectoryRemoved` to change the set after the session has
-	 * started.
-	 *
-	 * Ignored for forked sessions — a fork inherits its working directories
-	 * from the source session identified by `fork`.
+	 * Omit to start the session with no custom agent selected (provider default).
 	 */
-	workingDirectories?: URI[];
+	agent?: AgentSelection;
+	/** Working directory for the session */
+	workingDirectory?: URI;
 	/**
 	 * Fork from an existing session. The new session is populated with content
 	 * from the source session up to and including the specified turn's response.
@@ -92,27 +84,14 @@ export interface CreateSessionParams extends BaseParams {
 	 */
 	config?: Record<string, unknown>;
 	/**
-	 * Eagerly claim an active client role for the new session.
+	 * Eagerly claim the active client role for the new session.
 	 *
-	 * When provided, the server initializes the session with this client as an
-	 * active client, equivalent to dispatching a `session/activeClientSet`
+	 * When provided, the server initializes the session with this client as the
+	 * active client, equivalent to dispatching a `session/activeClientChanged`
 	 * action immediately after creation. The `clientId` MUST match the
 	 * `clientId` the creating client supplied in `initialize`.
 	 */
 	activeClient?: SessionActiveClient;
-	/**
-	 * Opt-in progress token. When set, the client is offering to receive
-	 * `progress` notifications (see `ProgressParams`) for any long-running work
-	 * the server does to bring this session up — most notably the lazy,
-	 * first-use download of the provider's native SDK. The server echoes this
-	 * exact token on every `progress` frame so the client can correlate it to
-	 * this `createSession` call (and the UI awaiting it).
-	 *
-	 * The token MUST be unique across the client's active requests. The server
-	 * MAY ignore it (e.g. when nothing long-running is needed), in which case no
-	 * `progress` notifications are emitted.
-	 */
-	progressToken?: string;
 }
 
 // ─── disposeSession ──────────────────────────────────────────────────────────
@@ -133,16 +112,8 @@ export interface DisposeSessionParams extends BaseParams { }
 // ─── fetchTurns ──────────────────────────────────────────────────────────────
 
 /**
- * Requests that the host load older historical turns into a chat state.
- *
- * The command result does not carry turns. Instead, before responding, the host
- * MUST dispatch `chat/turnsLoaded` to insert any loaded turns into the chat
- * channel's `turns` state, ahead of the already-loaded window, and update or
- * clear `turnsNextCursor`.
- *
- * Before applying any operation that references a turn outside the currently
- * loaded window, the host MUST eagerly load enough older turns into state for
- * that operation to reduce against valid state.
+ * Fetches historical turns for a session. Used for lazy loading of conversation
+ * history.
  *
  * @category Commands
  * @method fetchTurns
@@ -151,31 +122,39 @@ export interface DisposeSessionParams extends BaseParams { }
  * @version 1
  * @example
  * ```jsonc
- * // Client → Server (load the next page indicated by ChatState.turnsNextCursor)
+ * // Client → Server (fetch the 20 most recent turns)
  * { "jsonrpc": "2.0", "id": 8, "method": "fetchTurns",
- *   "params": { "channel": "ahp-chat:/<uuid>", "cursor": "opaque-cursor" } }
+ *   "params": { "channel": "ahp-session:/<uuid>", "limit": 20 } }
  *
- * // Server updates chat state, then responds
- * { "jsonrpc": "2.0", "id": 8, "result": {} }
+ * // Server → Client
+ * { "jsonrpc": "2.0", "id": 8, "result": {
+ *   "turns": [ { "id": "t1", ... }, { "id": "t2", ... } ],
+ *   "hasMore": true
+ * }}
+ *
+ * // Client → Server (fetch 20 turns before t1)
+ * { "jsonrpc": "2.0", "id": 9, "method": "fetchTurns",
+ *   "params": { "channel": "ahp-session:/<uuid>", "before": "t1", "limit": 20 } }
  * ```
  */
 export interface FetchTurnsParams extends BaseParams {
-	/** Chat URI */
+	/** Session URI */
 	channel: URI;
-	/**
-	 * Opaque cursor from `ChatState.turnsNextCursor`.
-	 *
-	 * The host MUST reject unrecognised cursors with `InvalidParams`. Omit only
-	 * when asking the host to opportunistically load its next older page for the
-	 * chat, if any.
-	 */
-	cursor?: string;
+	/** Turn ID to fetch before (exclusive). Omit to fetch from the most recent turn. */
+	before?: string;
+	/** Maximum number of turns to return. Server MAY impose its own upper bound. */
+	limit?: number;
 }
 
 /**
  * Result of the `fetchTurns` command.
  */
-export interface FetchTurnsResult { }
+export interface FetchTurnsResult {
+	/** The requested turns, ordered oldest-first */
+	turns: Turn[];
+	/** Whether more turns exist before the returned range */
+	hasMore: boolean;
+}
 
 // ─── completions ─────────────────────────────────────────────────────────────
 
@@ -212,7 +191,7 @@ export const enum CompletionItemKind {
  * // User has typed "look at @foo" and the cursor is just after "@foo".
  * // Client → Server
  * { "jsonrpc": "2.0", "id": 12, "method": "completions",
- *   "params": { "kind": "userMessage", "channel": "ahp-chat:/<uuid>",
+ *   "params": { "kind": "userMessage", "channel": "ahp-session:/<uuid>",
  *               "text": "look at @foo", "offset": 12 } }
  *
  * // Server → Client
@@ -236,7 +215,7 @@ export const enum CompletionItemKind {
 export interface CompletionsParams extends BaseParams {
 	/** What kind of completion is being requested. */
 	kind: CompletionItemKind;
-	/** The chat URI the completion is being requested for. */
+	/** The session URI the completion is being requested for. */
 	channel: URI;
 	/**
 	 * The complete text of the input being completed (e.g. the full user

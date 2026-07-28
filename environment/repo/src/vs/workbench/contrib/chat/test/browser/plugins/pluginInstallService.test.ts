@@ -15,7 +15,6 @@ import { ILogService, NullLogService } from '../../../../../../platform/log/comm
 import { INotificationService } from '../../../../../../platform/notification/common/notification.js';
 import { IProgressService } from '../../../../../../platform/progress/common/progress.js';
 import { IQuickInputService } from '../../../../../../platform/quickinput/common/quickInput.js';
-import { IPathService } from '../../../../../services/path/common/pathService.js';
 import { ITerminalService } from '../../../../terminal/browser/terminal.js';
 import { PluginInstallService } from '../../../browser/pluginInstallService.js';
 import { IAgentPluginRepositoryService, IEnsureRepositoryOptions, IPullRepositoryOptions } from '../../../common/plugins/agentPluginRepositoryService.js';
@@ -69,8 +68,6 @@ suite('PluginInstallService', () => {
 		updatePluginSourceCalls: { plugin: IMarketplacePlugin; options?: IPullRepositoryOptions }[];
 		/** Whether the marketplace is already trusted */
 		marketplaceTrusted: boolean;
-		/** Whether the strict-marketplace enterprise policy is active */
-		strictMarketplacePolicyActive?: boolean;
 		/** Canonical IDs that were trusted via trustMarketplace() */
 		trustedMarketplaces: string[];
 		/** Plugins returned by readPluginsFromDirectory */
@@ -85,16 +82,6 @@ suite('PluginInstallService', () => {
 		configuredMarketplaces: string[];
 		/** Updated marketplace config values */
 		updatedMarketplaces: string[] | undefined;
-		/** Whether readResult resolves to a directory (IFileService.resolve) */
-		resolveIsDirectory: boolean;
-		/** Whether the directory is a standalone plugin (isPluginDirectory) */
-		isPluginDirectoryResult: boolean;
-		/** Current configured plugin location values */
-		configuredPluginLocations: Record<string, boolean>;
-		/** Updated plugin location config values */
-		updatedPluginLocations: Record<string, boolean> | undefined;
-		/** User home directory used to expand `~` paths */
-		userHome: string;
 	}
 
 	function createDefaults(): MockState {
@@ -112,7 +99,6 @@ suite('PluginInstallService', () => {
 			pullRepositoryCalls: [],
 			updatePluginSourceCalls: [],
 			marketplaceTrusted: true,
-			strictMarketplacePolicyActive: false,
 			trustedMarketplaces: [],
 			readPluginsResult: [],
 			singlePluginManifestResult: undefined,
@@ -120,11 +106,6 @@ suite('PluginInstallService', () => {
 			quickInputResult: undefined,
 			configuredMarketplaces: [],
 			updatedMarketplaces: undefined,
-			resolveIsDirectory: true,
-			isPluginDirectoryResult: false,
-			configuredPluginLocations: {},
-			updatedPluginLocations: undefined,
-			userHome: '/home/user',
 		};
 	}
 
@@ -140,7 +121,6 @@ suite('PluginInstallService', () => {
 				}
 				return state.fileExistsResult;
 			},
-			resolve: async (resource: URI) => ({ resource, isDirectory: state.resolveIsDirectory }),
 		} as unknown as IFileService);
 
 		// INotificationService
@@ -289,13 +269,11 @@ suite('PluginInstallService', () => {
 				state.addedPlugins.push({ uri: uri.toString(), plugin });
 			},
 			isMarketplaceTrusted: () => state.marketplaceTrusted,
-			isStrictMarketplacePolicyActive: () => state.strictMarketplacePolicyActive ?? false,
 			trustMarketplace: (ref: IMarketplaceReference) => {
 				state.trustedMarketplaces.push(ref.canonicalId);
 			},
 			readPluginsFromDirectory: async () => state.readPluginsResult,
 			readSinglePluginManifest: async () => state.singlePluginManifestResult,
-			isPluginDirectory: async () => state.isPluginDirectoryResult,
 		} as unknown as IPluginMarketplaceService);
 
 		// IConfigurationService
@@ -304,17 +282,11 @@ suite('PluginInstallService', () => {
 				if (key === ChatConfiguration.PluginMarketplaces) {
 					return state.configuredMarketplaces;
 				}
-				if (key === ChatConfiguration.PluginLocations) {
-					return state.configuredPluginLocations;
-				}
 				return undefined;
 			},
 			inspect: (key: string) => {
 				if (key === ChatConfiguration.PluginMarketplaces) {
 					return { userValue: state.configuredMarketplaces, defaultValue: undefined, policyValue: undefined };
-				}
-				if (key === ChatConfiguration.PluginLocations) {
-					return { userValue: state.configuredPluginLocations, defaultValue: undefined, policyValue: undefined };
 				}
 				return { userValue: undefined, defaultValue: undefined, policyValue: undefined };
 			},
@@ -322,16 +294,8 @@ suite('PluginInstallService', () => {
 				if (key === ChatConfiguration.PluginMarketplaces) {
 					state.updatedMarketplaces = value as string[];
 				}
-				if (key === ChatConfiguration.PluginLocations) {
-					state.updatedPluginLocations = value as Record<string, boolean>;
-				}
 			},
 		} as unknown as IConfigurationService);
-
-		// IPathService
-		instantiationService.stub(IPathService, {
-			userHome: async () => URI.file(state.userHome),
-		} as unknown as IPathService);
 
 		// IQuickInputService
 		instantiationService.stub(IQuickInputService, {
@@ -885,131 +849,16 @@ suite('PluginInstallService', () => {
 
 		test('rejects invalid source strings', async () => {
 			const { service, state } = createService();
-			const result = await service.installPluginFromSource('not a valid source');
-			assert.strictEqual(result.success, false);
-			assert.ok(result.message);
+			await service.installPluginFromSource('not a valid source');
 			assert.strictEqual(state.addedPlugins.length, 0);
+			assert.strictEqual(state.notifications.length, 1);
 		});
 
-		test('validatePluginSource accepts git and local sources and rejects garbage', () => {
-			const { service } = createService();
-			assert.strictEqual(service.validatePluginSource('owner/repo'), undefined);
-			assert.strictEqual(service.validatePluginSource('https://github.com/owner/repo.git'), undefined);
-			assert.strictEqual(service.validatePluginSource('file:///some/path'), undefined);
-			assert.strictEqual(service.validatePluginSource('/abs/path'), undefined);
-			assert.strictEqual(service.validatePluginSource('~/plugins/foo'), undefined);
-			assert.ok(service.validatePluginSource('not a valid source'));
-		});
-
-		test('installs a local folder marketplace and registers it under chat.plugins.marketplaces', async () => {
-			const ref = makeMarketplaceRef('file:///some/marketplace');
-			const discoveredPlugin = createPlugin({
-				name: 'local-marketplace-plugin',
-				sourceDescriptor: { kind: PluginSourceKind.RelativePath, path: '' },
-				marketplace: ref.displayLabel,
-				marketplaceReference: ref,
-				marketplaceType: MarketplaceType.OpenPlugin,
-			});
-			const { service, state } = createService({
-				readPluginsResult: [discoveredPlugin],
-			});
-
-			await service.installPluginFromSource('file:///some/marketplace');
-
-			assert.strictEqual(state.notifications.length, 0);
-			assert.strictEqual(state.addedPlugins.length, 1);
-			assert.strictEqual(state.addedPlugins[0].plugin.name, 'local-marketplace-plugin');
-			assert.deepStrictEqual(state.updatedMarketplaces, ['file:///some/marketplace']);
-			assert.strictEqual(state.updatedPluginLocations, undefined);
-		});
-
-		test('does not persist a local marketplace to config when trust is declined', async () => {
-			const ref = makeMarketplaceRef('file:///some/marketplace');
-			const discoveredPlugin = createPlugin({
-				name: 'local-marketplace-plugin',
-				sourceDescriptor: { kind: PluginSourceKind.RelativePath, path: '' },
-				marketplace: ref.displayLabel,
-				marketplaceReference: ref,
-				marketplaceType: MarketplaceType.OpenPlugin,
-			});
-			const { service, state } = createService({
-				readPluginsResult: [discoveredPlugin],
-				marketplaceTrusted: false,
-				dialogConfirmResult: false,
-			});
-
-			const result = await service.installPluginFromSource('file:///some/marketplace');
-
-			assert.strictEqual(result.success, false);
+		test('rejects local file URIs', async () => {
+			const { service, state } = createService();
+			await service.installPluginFromSource('file:///some/local/path');
 			assert.strictEqual(state.addedPlugins.length, 0);
-			assert.strictEqual(state.updatedMarketplaces, undefined);
-		});
-
-		test('registers a local folder standalone plugin under chat.pluginLocations', async () => {
-			const { service, state } = createService({
-				readPluginsResult: [],
-				isPluginDirectoryResult: true,
-			});
-
-			await service.installPluginFromSource('/abs/my-plugin');
-
-			assert.strictEqual(state.notifications.length, 0);
-			assert.strictEqual(state.addedPlugins.length, 0);
-			assert.deepStrictEqual(state.updatedPluginLocations, { '/abs/my-plugin': true });
-			assert.strictEqual(state.updatedMarketplaces, undefined);
-		});
-
-		test('expands ~ paths but persists the original form in chat.pluginLocations', async () => {
-			const { service, state } = createService({
-				readPluginsResult: [],
-				isPluginDirectoryResult: true,
-				userHome: '/home/user',
-			});
-
-			await service.installPluginFromSource('~/my-plugin');
-
-			assert.deepStrictEqual(state.updatedPluginLocations, { '~/my-plugin': true });
-		});
-
-		test('registers a file:// standalone plugin using its filesystem path', async () => {
-			const { service, state } = createService({
-				readPluginsResult: [],
-				isPluginDirectoryResult: true,
-			});
-
-			await service.installPluginFromSource('file:///some/plugin');
-
-			assert.strictEqual(state.addedPlugins.length, 0);
-			assert.ok(state.updatedPluginLocations);
-			assert.deepStrictEqual(Object.values(state.updatedPluginLocations!), [true]);
-			assert.strictEqual(Object.keys(state.updatedPluginLocations!).length, 1);
-		});
-
-		test('shows error when local folder does not exist', async () => {
-			const { service, state } = createService({
-				resolveIsDirectory: false,
-			});
-
-			const result = await service.installPluginFromSource('/abs/missing');
-
-			assert.strictEqual(result.success, false);
-			assert.ok(result.message);
-			assert.strictEqual(state.addedPlugins.length, 0);
-			assert.strictEqual(state.updatedPluginLocations, undefined);
-		});
-
-		test('shows error when local folder is neither a marketplace nor a plugin', async () => {
-			const { service, state } = createService({
-				readPluginsResult: [],
-				isPluginDirectoryResult: false,
-			});
-
-			const result = await service.installPluginFromSource('/abs/empty');
-
-			assert.strictEqual(result.success, false);
-			assert.ok(result.message?.includes('No plugin or marketplace found'));
-			assert.strictEqual(state.addedPlugins.length, 0);
-			assert.strictEqual(state.updatedPluginLocations, undefined);
+			assert.strictEqual(state.notifications.length, 1);
 		});
 
 		test('installs single plugin from GitHub shorthand with marketplace.json', async () => {
@@ -1039,11 +888,11 @@ suite('PluginInstallService', () => {
 				readPluginsResult: [],
 			});
 
-			const result = await service.installPluginFromSource('owner/cool-tool');
+			await service.installPluginFromSource('owner/cool-tool');
 
-			assert.strictEqual(result.success, false);
-			assert.ok(result.message?.includes('No plugins found'));
 			assert.strictEqual(state.addedPlugins.length, 0);
+			assert.strictEqual(state.notifications.length, 1);
+			assert.ok(state.notifications[0].message.includes('No plugins found'));
 		});
 
 		test('shows quick pick for multi-plugin repos', async () => {
@@ -1118,11 +967,11 @@ suite('PluginInstallService', () => {
 				readPluginsResult: [],
 			});
 
-			const result = await service.installPluginFromSource('https://github.com/owner/my-tool.git');
+			await service.installPluginFromSource('https://github.com/owner/my-tool.git');
 
-			assert.strictEqual(result.success, false);
-			assert.ok(result.message?.includes('No plugins found'));
 			assert.strictEqual(state.addedPlugins.length, 0);
+			assert.strictEqual(state.notifications.length, 1);
+			assert.ok(state.notifications[0].message.includes('No plugins found'));
 		});
 
 		test('shows error when clone directory does not exist', async () => {
@@ -1131,11 +980,10 @@ suite('PluginInstallService', () => {
 				fileExistsResult: false,
 			});
 
-			const result = await service.installPluginFromSource('owner/missing');
+			await service.installPluginFromSource('owner/missing');
 
-			assert.strictEqual(result.success, false);
-			assert.ok(result.message);
 			assert.strictEqual(state.addedPlugins.length, 0);
+			assert.strictEqual(state.notifications.length, 1);
 		});
 
 		test('adds marketplace to config after installing single plugin', async () => {
@@ -1243,7 +1091,7 @@ suite('PluginInstallService', () => {
 				singlePluginManifestResult: singlePlugin,
 			});
 
-			const result = await service.installPluginFromSource('owner/single-plugin-repo', { plugin: 'requested-name' });
+			const result = await service.installPluginFromValidatedSource('owner/single-plugin-repo', { plugin: 'requested-name' });
 
 			assert.strictEqual(result.success, false);
 			assert.ok(result.message?.includes('not found'));
@@ -1257,11 +1105,11 @@ suite('PluginInstallService', () => {
 				singlePluginManifestResult: undefined,
 			});
 
-			const result = await service.installPluginFromSource('owner/empty-repo');
+			await service.installPluginFromSource('owner/empty-repo');
 
-			assert.strictEqual(result.success, false);
-			assert.ok(result.message?.includes('No plugins found'));
 			assert.strictEqual(state.addedPlugins.length, 0);
+			assert.strictEqual(state.notifications.length, 1);
+			assert.ok(state.notifications[0].message.includes('No plugins found'));
 		});
 	});
 });

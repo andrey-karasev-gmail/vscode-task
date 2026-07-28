@@ -7,7 +7,6 @@ import * as DOM from '../../../../../base/browser/dom.js';
 import { Disposable, IDisposable } from '../../../../../base/common/lifecycle.js';
 import { ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { AICustomizationManagementSection } from './aiCustomizationManagement.js';
-import { IPromptMigrationInfo } from './promptMigration.js';
 import { IAICustomizationWorkspaceService, IWelcomePageFeatures } from '../../common/aiCustomizationWorkspaceService.js';
 import { PromptLaunchersAICustomizationWelcomePage } from './aiCustomizationWelcomePagePromptLaunchers.js';
 import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
@@ -18,7 +17,6 @@ export interface IWelcomePageCallbacks {
 	selectSection(section: AICustomizationManagementSection): void;
 	selectSectionWithMarketplace(section: AICustomizationManagementSection): void;
 	closeEditor(): void;
-	migratePromptFiles(): void;
 	/**
 	 * Prefill the chat input with a query. In the sessions window this
 	 * uses the sessions chat widget; in core VS Code it opens the chat view.
@@ -32,8 +30,6 @@ export interface IWelcomePageCallbacks {
 export interface IAICustomizationWelcomePageImplementation extends IDisposable {
 	readonly container: HTMLElement;
 	rebuildCards(visibleSectionIds: ReadonlySet<AICustomizationManagementSection>): void;
-	setHarnessLabel(label: string): void;
-	setPromptMigrationInfo(info: IPromptMigrationInfo | undefined): void;
 	focus(): void;
 	/** Called when the welcome page becomes visible after navigation — clears any transient state. */
 	reset?(): void;
@@ -55,26 +51,17 @@ export class AICustomizationWelcomePage extends Disposable {
 		commandService: ICommandService,
 		workspaceService: IAICustomizationWorkspaceService,
 		hoverService: IHoverService,
-		harnessLabel: string,
 	) {
 		super();
 
 		this.container = DOM.append(parent, $('.welcome-page-host'));
 		this.container.style.height = '100%';
 		this.container.style.overflow = 'hidden';
-		this.implementation = this._register(new PromptLaunchersAICustomizationWelcomePage(this.container, welcomePageFeatures, callbacks, commandService, workspaceService, hoverService, harnessLabel));
+		this.implementation = this._register(new PromptLaunchersAICustomizationWelcomePage(this.container, welcomePageFeatures, callbacks, commandService, workspaceService, hoverService));
 	}
 
 	rebuildCards(visibleSectionIds: ReadonlySet<AICustomizationManagementSection>): void {
 		this.implementation.rebuildCards(visibleSectionIds);
-	}
-
-	setHarnessLabel(label: string): void {
-		this.implementation.setHarnessLabel(label);
-	}
-
-	setPromptMigrationInfo(info: IPromptMigrationInfo | undefined): void {
-		this.implementation.setPromptMigrationInfo(info);
 	}
 
 	focus(): void {

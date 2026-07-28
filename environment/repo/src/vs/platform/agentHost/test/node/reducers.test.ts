@@ -5,45 +5,35 @@
 
 import assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
-import { changesetReducer, chatReducer, sessionReducer } from '../../common/state/protocol/reducers.js';
+import { changesetReducer, sessionReducer } from '../../common/state/protocol/reducers.js';
 import { ActionType } from '../../common/state/sessionActions.js';
-import { ChangesetStatus, ChangesetOperationStatus, CustomizationLoadStatus, MessageKind, ChatInputAnswerState, ChatInputAnswerValueKind, ChatInputQuestionKind, ChatInputResponseKind, ChatOriginKind, SessionLifecycle, SessionStatus, ToolCallConfirmationReason, ToolCallRiskAssessmentKind, ToolCallRiskAssessmentStatus, ResponsePartKind, ToolCallStatus, TurnState, type AgentCustomization, type ChangesetState, type Customization, type PluginCustomization, type ChatState, type SessionState } from '../../common/state/sessionState.js';
+import { ChangesetStatus, CustomizationLoadStatus, MessageKind, SessionInputAnswerState, SessionInputAnswerValueKind, SessionInputQuestionKind, SessionInputResponseKind, SessionLifecycle, SessionStatus, ToolCallConfirmationReason, type AgentCustomization, type ChangesetState, type Customization, type PluginCustomization, type SessionState } from '../../common/state/sessionState.js';
 import { CustomizationType } from '../../common/state/protocol/state.js';
 
 function makeSession(): SessionState {
 	return {
-		provider: 'copilot',
-		title: 'Test',
-		status: SessionStatus.Idle,
-		project: { uri: 'file:///test-project', displayName: 'Test Project' },
+		summary: {
+			resource: 'copilot:/test',
+			provider: 'copilot',
+			title: 'Test',
+			status: SessionStatus.Idle,
+			createdAt: Date.now(),
+			modifiedAt: Date.now(),
+			project: { uri: 'file:///test-project', displayName: 'Test Project' },
+		},
 		lifecycle: SessionLifecycle.Ready,
-		activeClients: [],
-		chats: [],
-	};
-}
-
-function makeChat(): ChatState {
-	const now = new Date(Date.now()).toISOString();
-	return {
-		resource: 'ahp-chat://test',
-		title: 'Test',
-		status: SessionStatus.Idle,
-		modifiedAt: now,
-		origin: { kind: ChatOriginKind.User },
 		turns: [],
-		activeTurn: undefined,
 	};
 }
 
-function withActiveTurnAndToolCall(state: ChatState): ChatState {
-	state = chatReducer(state, {
-		type: ActionType.ChatTurnStarted,
+function withActiveTurnAndToolCall(state: SessionState): SessionState {
+	state = sessionReducer(state, {
+		type: ActionType.SessionTurnStarted,
 		turnId: 'turn-1',
-		startedAt: '2025-01-01T00:00:00.000Z',
 		message: { text: 'hello', origin: { kind: MessageKind.User } },
 	});
-	state = chatReducer(state, {
-		type: ActionType.ChatToolCallStart,
+	state = sessionReducer(state, {
+		type: ActionType.SessionToolCallStart,
 		turnId: 'turn-1',
 		toolCallId: 'tc-1',
 		toolName: 'readFile',
@@ -52,81 +42,31 @@ function withActiveTurnAndToolCall(state: ChatState): ChatState {
 	return state;
 }
 
-suite('chatReducer – summaryStatus with tool call confirmations and input requests', () => {
+suite('sessionReducer – summaryStatus with tool call confirmations and input requests', () => {
 
 	ensureNoDisposablesAreLeakedInTestSuite();
 
-	test('preserves turn start timestamp and duration after completion', () => {
-		let state = chatReducer(makeChat(), {
-			type: ActionType.ChatTurnStarted,
-			turnId: 'turn-1',
-			startedAt: '2025-01-01T00:00:00.000Z',
-			message: { text: 'hello', origin: { kind: MessageKind.User } },
-		});
-		const activeStartedAt = state.activeTurn?.startedAt;
-		state = chatReducer(state, {
-			type: ActionType.ChatTurnComplete,
-			turnId: 'turn-1',
-			duration: 150_000,
-		});
-
-		assert.deepStrictEqual({
-			activeStartedAt,
-			completedStartedAt: state.turns[0].startedAt,
-			duration: state.turns[0].duration,
-		}, {
-			activeStartedAt: '2025-01-01T00:00:00.000Z',
-			completedStartedAt: '2025-01-01T00:00:00.000Z',
-			duration: 150_000,
-		});
-	});
-
-	test('clamps negative terminal duration', () => {
-		const active = chatReducer(makeChat(), {
-			type: ActionType.ChatTurnStarted,
-			turnId: 'turn-1',
-			startedAt: '2025-01-01T00:00:00.000Z',
-			message: { text: 'hello', origin: { kind: MessageKind.User } },
-		});
-		const afterNegativeDuration = chatReducer(active, {
-			type: ActionType.ChatTurnComplete,
-			turnId: 'turn-1',
-			duration: -5,
-		});
-
-		assert.deepStrictEqual(afterNegativeDuration.turns[0], {
-			id: 'turn-1',
-			startedAt: '2025-01-01T00:00:00.000Z',
-			duration: 0,
-			message: { text: 'hello', origin: { kind: MessageKind.User } },
-			responseParts: [],
-			usage: undefined,
-			state: TurnState.Complete,
-			error: undefined,
-		});
-	});
-
-	test('Chat status is InputNeeded when a tool call is PendingConfirmation', () => {
-		let state = withActiveTurnAndToolCall(makeChat());
+	test('SessionStatus is InputNeeded when a tool call is PendingConfirmation', () => {
+		let state = withActiveTurnAndToolCall(makeSession());
 
 		// Transition to PendingConfirmation (no `confirmed` field)
-		state = chatReducer(state, {
-			type: ActionType.ChatToolCallReady,
+		state = sessionReducer(state, {
+			type: ActionType.SessionToolCallReady,
 			turnId: 'turn-1',
 			toolCallId: 'tc-1',
 			invocationMessage: 'Read file?',
 			toolInput: '/foo.ts',
 		});
 
-		assert.strictEqual(state.status, SessionStatus.InputNeeded);
+		assert.strictEqual(state.summary.status, SessionStatus.InputNeeded);
 	});
 
-	test('Chat status is InputNeeded when a tool call is PendingResultConfirmation', () => {
-		let state = withActiveTurnAndToolCall(makeChat());
+	test('SessionStatus is InputNeeded when a tool call is PendingResultConfirmation', () => {
+		let state = withActiveTurnAndToolCall(makeSession());
 
 		// Transition to Running first
-		state = chatReducer(state, {
-			type: ActionType.ChatToolCallReady,
+		state = sessionReducer(state, {
+			type: ActionType.SessionToolCallReady,
 			turnId: 'turn-1',
 			toolCallId: 'tc-1',
 			invocationMessage: 'Read file',
@@ -135,8 +75,8 @@ suite('chatReducer – summaryStatus with tool call confirmations and input requ
 		});
 
 		// Then complete with requiresResultConfirmation
-		state = chatReducer(state, {
-			type: ActionType.ChatToolCallComplete,
+		state = sessionReducer(state, {
+			type: ActionType.SessionToolCallComplete,
 			turnId: 'turn-1',
 			toolCallId: 'tc-1',
 			requiresResultConfirmation: true,
@@ -146,44 +86,44 @@ suite('chatReducer – summaryStatus with tool call confirmations and input requ
 			},
 		});
 
-		assert.strictEqual(state.status, SessionStatus.InputNeeded);
+		assert.strictEqual(state.summary.status, SessionStatus.InputNeeded);
 	});
 
 	test('SessionStatus transitions from InputNeeded to InProgress when tool call is confirmed', () => {
-		let state = withActiveTurnAndToolCall(makeChat());
+		let state = withActiveTurnAndToolCall(makeSession());
 
 		// Transition to PendingConfirmation
-		state = chatReducer(state, {
-			type: ActionType.ChatToolCallReady,
+		state = sessionReducer(state, {
+			type: ActionType.SessionToolCallReady,
 			turnId: 'turn-1',
 			toolCallId: 'tc-1',
 			invocationMessage: 'Read file?',
 			toolInput: '/foo.ts',
 		});
-		assert.strictEqual(state.status, SessionStatus.InputNeeded);
+		assert.strictEqual(state.summary.status, SessionStatus.InputNeeded);
 
 		// Confirm it
-		state = chatReducer(state, {
-			type: ActionType.ChatToolCallConfirmed,
+		state = sessionReducer(state, {
+			type: ActionType.SessionToolCallConfirmed,
 			turnId: 'turn-1',
 			toolCallId: 'tc-1',
 			approved: true,
 			confirmed: ToolCallConfirmationReason.UserAction,
 		});
 
-		assert.strictEqual(state.status, SessionStatus.InProgress);
+		assert.strictEqual(state.summary.status, SessionStatus.InProgress);
 	});
 
-	test('Chat status is InputNeeded with an unresolved input request response part', () => {
-		let state = withActiveTurnAndToolCall(makeChat());
+	test('SessionStatus is InputNeeded with inputRequests', () => {
+		let state = withActiveTurnAndToolCall(makeSession());
 
-		state = chatReducer(state, {
-			type: ActionType.ChatInputRequested,
+		state = sessionReducer(state, {
+			type: ActionType.SessionInputRequested,
 			request: {
 				id: 'req-1',
 				message: 'What is your name?',
 				questions: [{
-					kind: ChatInputQuestionKind.Text,
+					kind: SessionInputQuestionKind.Text,
 					id: 'q-1',
 					message: 'What is your name?',
 					required: true
@@ -191,191 +131,55 @@ suite('chatReducer – summaryStatus with tool call confirmations and input requ
 			},
 		});
 
-		assert.deepStrictEqual({
-			status: state.status,
-			responsePart: state.activeTurn?.responseParts.at(-1),
-		}, {
-			status: SessionStatus.InputNeeded,
-			responsePart: {
-				kind: ResponsePartKind.InputRequest,
-				request: {
-					id: 'req-1',
-					message: 'What is your name?',
-					questions: [{
-						kind: ChatInputQuestionKind.Text,
-						id: 'q-1',
-						message: 'What is your name?',
-						required: true,
-					}],
-				},
-			},
-		});
+		assert.strictEqual(state.summary.status, SessionStatus.InputNeeded);
 	});
 
-	test('ChatInputRequested without an active turn is ignored', () => {
-		const state = chatReducer(makeChat(), {
-			type: ActionType.ChatInputRequested,
-			request: { id: 'req-1', questions: [] },
-		});
-
-		assert.deepStrictEqual({
-			status: state.status,
-			activeTurn: state.activeTurn,
-		}, {
-			status: SessionStatus.Idle,
-			activeTurn: undefined,
-		});
-	});
-
-	test('SessionStatus transitions from InputNeeded to InProgress after ChatInputCompleted', () => {
-		let state = withActiveTurnAndToolCall(makeChat());
+	test('SessionStatus transitions from InputNeeded to InProgress after SessionInputCompleted', () => {
+		let state = withActiveTurnAndToolCall(makeSession());
 
 		// Add an input request
-		state = chatReducer(state, {
-			type: ActionType.ChatInputRequested,
+		state = sessionReducer(state, {
+			type: ActionType.SessionInputRequested,
 			request: {
 				id: 'req-1',
 				message: 'What is your name?',
 				questions: [{
-					kind: ChatInputQuestionKind.Text,
+					kind: SessionInputQuestionKind.Text,
 					id: 'q-1',
 					message: 'What is your name?',
 					required: true
 				}]
 			},
 		});
-		assert.strictEqual(state.status, SessionStatus.InputNeeded);
+		assert.strictEqual(state.summary.status, SessionStatus.InputNeeded);
 
 		// Complete the input request
-		state = chatReducer(state, {
-			type: ActionType.ChatInputCompleted,
+		state = sessionReducer(state, {
+			type: ActionType.SessionInputCompleted,
 			requestId: 'req-1',
-			response: ChatInputResponseKind.Accept,
-			answers: { 'q-1': { state: ChatInputAnswerState.Submitted, value: { kind: ChatInputAnswerValueKind.Text, value: 'Alice' } } },
+			response: SessionInputResponseKind.Accept,
+			answers: { 'q-1': { state: SessionInputAnswerState.Submitted, value: { kind: SessionInputAnswerValueKind.Text, value: 'Alice' } } },
 		});
 
-		assert.deepStrictEqual({
-			status: state.status,
-			responsePart: state.activeTurn?.responseParts.at(-1),
-		}, {
-			status: SessionStatus.InProgress,
-			responsePart: {
-				kind: ResponsePartKind.InputRequest,
-				request: {
-					id: 'req-1',
-					message: 'What is your name?',
-					questions: [{
-						kind: ChatInputQuestionKind.Text,
-						id: 'q-1',
-						message: 'What is your name?',
-						required: true,
-					}],
-					answers: {
-						'q-1': {
-							state: ChatInputAnswerState.Submitted,
-							value: { kind: ChatInputAnswerValueKind.Text, value: 'Alice' },
-						},
-					},
-				},
-				response: ChatInputResponseKind.Accept,
-			},
-		});
+		assert.strictEqual(state.summary.status, SessionStatus.InProgress);
 	});
 
-	test('Tool call transition to PendingConfirmation updates chat status to InputNeeded', () => {
-		let state = withActiveTurnAndToolCall(makeChat());
+	test('Tool call transition to PendingConfirmation updates summary status to InputNeeded', () => {
+		let state = withActiveTurnAndToolCall(makeSession());
 
-		// After ChatToolCallStart, status should be InProgress (tool is Streaming)
-		assert.strictEqual(state.status, SessionStatus.InProgress);
+		// After SessionToolCallStart, status should be InProgress (tool is Streaming)
+		assert.strictEqual(state.summary.status, SessionStatus.InProgress);
 
-		// Transition to PendingConfirmation via ChatToolCallReady (no confirmed)
-		state = chatReducer(state, {
-			type: ActionType.ChatToolCallReady,
+		// Transition to PendingConfirmation via SessionToolCallReady (no confirmed)
+		state = sessionReducer(state, {
+			type: ActionType.SessionToolCallReady,
 			turnId: 'turn-1',
 			toolCallId: 'tc-1',
 			invocationMessage: 'Read file?',
 			toolInput: '/foo.ts',
 		});
 
-		assert.strictEqual(state.status, SessionStatus.InputNeeded);
-	});
-
-	test('ChatToolCallReady preserves action metadata on pending and running tool calls', () => {
-		const state = withActiveTurnAndToolCall(makeChat());
-		const pending = chatReducer(state, {
-			type: ActionType.ChatToolCallReady,
-			turnId: 'turn-1',
-			toolCallId: 'tc-1',
-			invocationMessage: 'Read file?',
-			toolInput: '/foo.ts',
-			_meta: { autoApproveBySetting: true },
-		});
-		const running = chatReducer(state, {
-			type: ActionType.ChatToolCallReady,
-			turnId: 'turn-1',
-			toolCallId: 'tc-1',
-			invocationMessage: 'Read file',
-			toolInput: '/foo.ts',
-			confirmed: ToolCallConfirmationReason.NotNeeded,
-			_meta: { autoApproveBySetting: true },
-		});
-
-		const getToolCall = (s: ChatState) => {
-			const part = s.activeTurn?.responseParts.find(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.toolCallId === 'tc-1');
-			assert.ok(part?.kind === ResponsePartKind.ToolCall);
-			return part.toolCall;
-		};
-		assert.deepStrictEqual([
-			{ status: getToolCall(pending).status, meta: getToolCall(pending)._meta },
-			{ status: getToolCall(running).status, meta: getToolCall(running)._meta },
-		], [
-			{ status: ToolCallStatus.PendingConfirmation, meta: { autoApproveBySetting: true } },
-			{ status: ToolCallStatus.Running, meta: { autoApproveBySetting: true } },
-		]);
-	});
-
-	test('ChatToolCallReady updates an asynchronous judge result on a pending confirmation', () => {
-		const loading = chatReducer(withActiveTurnAndToolCall(makeChat()), {
-			type: ActionType.ChatToolCallReady,
-			turnId: 'turn-1',
-			toolCallId: 'tc-1',
-			invocationMessage: 'Read file?',
-			confirmationTitle: 'Read file',
-			toolInput: '/foo.ts',
-			riskAssessment: {
-				kind: ToolCallRiskAssessmentKind.Judge,
-				status: ToolCallRiskAssessmentStatus.Loading,
-			},
-		});
-		const complete = chatReducer(loading, {
-			type: ActionType.ChatToolCallReady,
-			turnId: 'turn-1',
-			toolCallId: 'tc-1',
-			invocationMessage: 'Read file?',
-			riskAssessment: {
-				kind: ToolCallRiskAssessmentKind.Judge,
-				status: ToolCallRiskAssessmentStatus.Complete,
-				reason: 'This reads a sensitive file.',
-				safety: 0.2,
-			},
-		});
-		const part = complete.activeTurn?.responseParts.find(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.toolCallId === 'tc-1');
-		assert.ok(part?.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.PendingConfirmation);
-
-		assert.deepStrictEqual({
-			confirmationTitle: part.toolCall.confirmationTitle,
-			toolInput: part.toolCall.toolInput,
-			riskAssessment: part.toolCall.riskAssessment,
-		}, {
-			confirmationTitle: 'Read file',
-			toolInput: '/foo.ts',
-			riskAssessment: {
-				kind: ToolCallRiskAssessmentKind.Judge,
-				status: ToolCallRiskAssessmentStatus.Complete,
-				reason: 'This reads a sensitive file.',
-				safety: 0.2,
-			},
-		});
+		assert.strictEqual(state.summary.status, SessionStatus.InputNeeded);
 	});
 });
 
@@ -423,13 +227,13 @@ suite('changesetReducer', () => {
 	});
 
 	test('ChangesetOperationsChanged with array replaces operations', () => {
-		const ops = [{ id: 'stage', label: 'Stage', scopes: [], status: ChangesetOperationStatus.Idle }];
+		const ops = [{ id: 'stage', label: 'Stage', scopes: [] }];
 		const next = changesetReducer(ready, { type: ActionType.ChangesetOperationsChanged, operations: ops });
 		assert.deepStrictEqual(next.operations, ops);
 	});
 
 	test('ChangesetOperationsChanged with undefined strips operations', () => {
-		const seeded = changesetReducer(ready, { type: ActionType.ChangesetOperationsChanged, operations: [{ id: 'stage', label: 'Stage', scopes: [], status: ChangesetOperationStatus.Idle }] });
+		const seeded = changesetReducer(ready, { type: ActionType.ChangesetOperationsChanged, operations: [{ id: 'stage', label: 'Stage', scopes: [] }] });
 		const next = changesetReducer(seeded, { type: ActionType.ChangesetOperationsChanged, operations: undefined });
 		assert.strictEqual(next.operations, undefined);
 	});

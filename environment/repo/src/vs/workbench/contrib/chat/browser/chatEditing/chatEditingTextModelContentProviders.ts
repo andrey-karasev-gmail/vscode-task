@@ -47,41 +47,15 @@ export class ChatEditingTextModelContentProvider implements ITextModelContentPro
 	}
 }
 
-type ChatEditingSnapshotTextModelContentQueryData = { session: UriComponents; requestId: string | undefined; undoStop: string | undefined; scheme: string; authority: string };
+type ChatEditingSnapshotTextModelContentQueryData = { session: UriComponents; requestId: string | undefined; undoStop: string | undefined; scheme: string | undefined };
 
 export class ChatEditingSnapshotTextModelContentProvider implements ITextModelContentProvider {
-	public static getSnapshotFileURI(chatSessionResource: URI, requestId: string | undefined, undoStop: string | undefined, path: string, scheme: string, authority: string): URI {
+	public static getSnapshotFileURI(chatSessionResource: URI, requestId: string | undefined, undoStop: string | undefined, path: string, scheme?: string): URI {
 		return URI.from({
 			scheme: Schemas.chatEditingSnapshotScheme,
 			path,
-			query: JSON.stringify({ session: chatSessionResource, requestId: requestId ?? '', undoStop: undoStop ?? '', scheme, authority } satisfies ChatEditingSnapshotTextModelContentQueryData),
+			query: JSON.stringify({ session: chatSessionResource, requestId: requestId ?? '', undoStop: undoStop ?? '', scheme } satisfies ChatEditingSnapshotTextModelContentQueryData),
 		});
-	}
-
-	/**
-	 * Recovers the URI of the real file that a snapshot URI (as produced by
-	 * {@link getSnapshotFileURI}) was taken from, so callers can open the file
-	 * itself instead of a read-only snapshot. Returns the resource unchanged if
-	 * it is not a snapshot URI, or `undefined` if the origin cannot be recovered
-	 * (e.g. snapshot URIs persisted before the origin was recorded).
-	 */
-	public static getOriginalFileURI(resource: URI): URI | undefined {
-		if (resource.scheme !== Schemas.chatEditingSnapshotScheme) {
-			return resource;
-		}
-
-		let data: Partial<ChatEditingSnapshotTextModelContentQueryData>;
-		try {
-			data = JSON.parse(resource.query);
-		} catch {
-			return undefined;
-		}
-
-		if (typeof data.scheme !== 'string' || !data.scheme || typeof data.authority !== 'string') {
-			return undefined;
-		}
-
-		return resource.with({ scheme: data.scheme, authority: data.authority, query: '', fragment: '' });
 	}
 
 	constructor(

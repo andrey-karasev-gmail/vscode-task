@@ -71,7 +71,6 @@ const posixShellTypeMap = new Map<string, PosixShellType>([
 const generalShellTypeMap = new Map<string, GeneralShellType>([
 	['claude', GeneralShellType.Claude],
 	['codex', GeneralShellType.Codex],
-	['commandcode', GeneralShellType.CommandCode],
 	['copilot', GeneralShellType.Copilot],
 	['gemini', GeneralShellType.Gemini],
 	['pwsh', GeneralShellType.PowerShell],

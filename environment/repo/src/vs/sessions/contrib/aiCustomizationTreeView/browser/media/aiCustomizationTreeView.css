@@ -65,9 +65,9 @@
 	display: flex;
 	align-items: center;
 	height: 22px;
-	font-weight: var(--vscode-agents-fontWeight-semiBold);
+	font-weight: 600;
 	text-transform: uppercase;
-	font-size: var(--vscode-agents-fontSize-body2);
+	font-size: 11px;
 	letter-spacing: 0.5px;
 	color: var(--vscode-descriptionForeground);
 }
@@ -84,7 +84,7 @@
 	align-items: center;
 	height: 22px;
 	line-height: 22px;
-	font-weight: var(--vscode-agents-fontWeight-semiBold);
+	font-weight: 600;
 }
 
 .ai-customization-view .ai-customization-category .icon {

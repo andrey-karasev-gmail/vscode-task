@@ -14,16 +14,7 @@ interface IStatefulMarkerContainer {
 	value: StatefulMarkerWithModel;
 }
 
-export type StatefulMarkerWithModel = {
-	modelId: string;
-	marker: string;
-	/**
-	 * The local summary generation included when an extension-contributed/BYOK
-	 * response created this marker. Used only to filter stale markers before
-	 * crossing the `vscode.lm` boundary; first-party state is managed separately.
-	 */
-	summarizedAtRoundId?: string;
-};
+type StatefulMarkerWithModel = { modelId: string; marker: string };
 
 export interface IStatefulMarkerContainerProps extends BasePromptElementProps {
 	statefulMarker: StatefulMarkerWithModel;

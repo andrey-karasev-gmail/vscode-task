@@ -283,7 +283,7 @@ export class ChatEditingTextModelChangeService extends Disposable {
 			requestId: request?.id,
 			sessionId,
 			languageId,
-			mode: request?.modeInfo?.telemetryModeId,
+			mode: request?.modeInfo?.modeId,
 			extensionId,
 			codeBlockSuggestionId: request?.modeInfo?.applyCodeBlockSuggestionId,
 		});

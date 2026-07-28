@@ -566,7 +566,7 @@ suite('countTokens', () => {
 
 ```bash
 # TypeScript — must be zero errors
-npm run typecheck-client
+npm run compile-check-ts-native
 
 # Unit tests — all 95+ must pass
 scripts/test.sh --grep copilotApiService

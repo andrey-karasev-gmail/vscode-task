@@ -76,9 +76,6 @@ export class OpenEditorsView extends ViewPane {
 	private elements: (OpenEditor | IEditorGroup)[] = [];
 	private sortOrder: 'editorOrder' | 'alphabetical' | 'fullPath';
 	private blockFocusActiveEditorTracking = false;
-	private preserveSelectionOnRefresh = false;
-	private readonly editorIds = new WeakMap<EditorInput, number>();
-	private editorIdPool = 0;
 
 	constructor(
 		options: IViewletViewOptions,
@@ -118,20 +115,13 @@ export class OpenEditorsView extends ViewPane {
 				return;
 			}
 
-			this.scheduleListRefresh(false, this.structuralRefreshDelay);
+			this.listRefreshScheduler?.schedule(this.structuralRefreshDelay);
 		};
 
 		const groupDisposables = this._register(new DisposableMap<number>());
 		const addGroupListener = (group: IEditorGroup) => {
 			const groupModelChangeListener = group.onDidModelChange(e => {
 				if (this.listRefreshScheduler?.isScheduled()) {
-					switch (e.kind) {
-						case GroupModelChangeKind.EDITOR_ACTIVE:
-						case GroupModelChangeKind.EDITOR_OPEN:
-						case GroupModelChangeKind.EDITOR_MOVE:
-						case GroupModelChangeKind.EDITOR_CLOSE:
-							this.preserveSelectionOnRefresh = false;
-					}
 					return;
 				}
 				if (!this.isBodyVisible() || !this.list) {
@@ -156,7 +146,7 @@ export class OpenEditorsView extends ViewPane {
 					case GroupModelChangeKind.EDITOR_PIN:
 					case GroupModelChangeKind.EDITOR_LABEL:
 						this.list.splice(index, 1, [new OpenEditor(e.editor!, group)]);
-						this.focusActiveEditor(true);
+						this.focusActiveEditor();
 						break;
 					case GroupModelChangeKind.EDITOR_OPEN:
 					case GroupModelChangeKind.EDITOR_MOVE:
@@ -216,7 +206,7 @@ export class OpenEditorsView extends ViewPane {
 			new EditorGroupRenderer(this.keybindingService, this.instantiationService),
 			new OpenEditorRenderer(this.listLabels, this.instantiationService, this.keybindingService, this.configurationService)
 		], {
-			identityProvider: { getId: (element: OpenEditor | IEditorGroup) => this.getElementId(element) },
+			identityProvider: { getId: (element: OpenEditor | IEditorGroup) => element instanceof OpenEditor ? element.getId() : element.id.toString() },
 			dnd: this.dnd,
 			overrideStyles: this.getLocationBasedColors().listOverrideStyles,
 			accessibilityProvider: new OpenEditorsAccessibilityProvider(),
@@ -228,9 +218,6 @@ export class OpenEditorsView extends ViewPane {
 		// Register the refresh scheduler
 		let labelChangeListeners: IDisposable[] = [];
 		this.listRefreshScheduler = this._register(new RunOnceScheduler(() => {
-			const preserveSelection = this.preserveSelectionOnRefresh;
-			this.preserveSelectionOnRefresh = false;
-
 			// No need to refresh the list if it's not rendered
 			if (!this.list) {
 				return;
@@ -239,7 +226,7 @@ export class OpenEditorsView extends ViewPane {
 			const previousLength = this.list.length;
 			const elements = this.getElements();
 			this.list.splice(0, this.list.length, elements);
-			this.focusActiveEditor(preserveSelection);
+			this.focusActiveEditor();
 			if (previousLength !== this.list.length) {
 				this.updateSize();
 			}
@@ -249,7 +236,7 @@ export class OpenEditorsView extends ViewPane {
 				// We need to resort the list if the editor label changed
 				elements.forEach(e => {
 					if (e instanceof OpenEditor) {
-						labelChangeListeners.push(e.editor.onDidChangeLabel(() => this.scheduleListRefresh(true)));
+						labelChangeListeners.push(e.editor.onDidChangeLabel(() => this.listRefreshScheduler?.schedule()));
 					}
 				});
 			}
@@ -292,11 +279,11 @@ export class OpenEditorsView extends ViewPane {
 			}
 		}));
 
-		this.scheduleListRefresh(false, 0);
+		this.listRefreshScheduler.schedule(0);
 
 		this._register(this.onDidChangeBodyVisibility(visible => {
 			if (visible && this.needsRefresh) {
-				this.scheduleListRefresh(false, 0);
+				this.listRefreshScheduler?.schedule(0);
 			}
 		}));
 
@@ -455,32 +442,7 @@ export class OpenEditorsView extends ViewPane {
 		}
 	}
 
-	private scheduleListRefresh(preserveSelection: boolean, delay?: number): void {
-		if (!this.listRefreshScheduler) {
-			return;
-		}
-
-		if (!preserveSelection || !this.listRefreshScheduler.isScheduled()) {
-			this.preserveSelectionOnRefresh = preserveSelection;
-		}
-		this.listRefreshScheduler.schedule(delay);
-	}
-
-	private getElementId(element: OpenEditor | IEditorGroup): string {
-		if (!(element instanceof OpenEditor)) {
-			return element.id.toString();
-		}
-
-		let editorId = this.editorIds.get(element.editor);
-		if (editorId === undefined) {
-			editorId = this.editorIdPool++;
-			this.editorIds.set(element.editor, editorId);
-		}
-
-		return `openeditor:${element.groupId}:${editorId}`;
-	}
-
-	private focusActiveEditor(preserveSelection = false): void {
+	private focusActiveEditor(): void {
 		if (!this.list || this.blockFocusActiveEditorTracking) {
 			return;
 		}
@@ -490,9 +452,7 @@ export class OpenEditorsView extends ViewPane {
 			if (index >= 0) {
 				try {
 					this.list.setFocus([index]);
-					if (!preserveSelection) {
-						this.list.setSelection([index]);
-					}
+					this.list.setSelection([index]);
 					this.list.reveal(index);
 				} catch (e) {
 					// noop list updated in the meantime
@@ -502,9 +462,7 @@ export class OpenEditorsView extends ViewPane {
 		}
 
 		this.list.setFocus([]);
-		if (!preserveSelection) {
-			this.list.setSelection([]);
-		}
+		this.list.setSelection([]);
 	}
 
 	private onConfigurationChange(event: IConfigurationChangeEvent): void {
@@ -517,7 +475,7 @@ export class OpenEditorsView extends ViewPane {
 			if (this.dnd) {
 				this.dnd.sortOrder = this.sortOrder;
 			}
-			this.scheduleListRefresh(false);
+			this.listRefreshScheduler?.schedule();
 		}
 	}
 

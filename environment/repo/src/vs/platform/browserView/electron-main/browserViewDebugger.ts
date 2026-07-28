@@ -59,7 +59,8 @@ export class BrowserViewDebugger extends Disposable {
 	private _isPaused = false;
 	get isPaused(): boolean { return this._isPaused; }
 
-	readonly targetId: string;
+	private _targetId: string | undefined;
+	get targetId(): string | undefined { return this._targetId; }
 
 	private readonly _messageHandler: (event: Electron.Event, method: string, params: unknown, sessionId?: string) => void;
 	private readonly _electronDebugger: Electron.Debugger;
@@ -72,7 +73,6 @@ export class BrowserViewDebugger extends Disposable {
 		super();
 
 		this._electronDebugger = view.webContents.debugger;
-		this.targetId = view.webContents.getOrCreateDevToolsTargetId();
 
 		this._messageHandler = (_event: Electron.Event, method: string, params: unknown, sessionId?: string) => {
 			this.routeCDPEvent(method, params, sessionId);
@@ -85,7 +85,11 @@ export class BrowserViewDebugger extends Disposable {
 	 * Works for both the root page and sub-targets.
 	 */
 	async attach(): Promise<ICDPConnection> {
-		return this.attachToTarget(this.targetId);
+		if (!this._targetId) {
+			const targetInfo = await this.getTargetInfo();
+			this._targetId = targetInfo.targetId;
+		}
+		return this.attachToTarget(this._targetId);
 	}
 
 	async attachToTarget(targetId: string): Promise<ICDPConnection> {
@@ -245,7 +249,7 @@ export class BrowserViewDebugger extends Disposable {
 	}
 
 	private registerSession(sessionId: string, targetInfo: CDPTargetInfo, waitingForDebugger: boolean, parentSessionId: string | undefined): DebugSession {
-		if (!this._knownTargets.has(targetInfo.targetId) && targetInfo.targetId !== this.targetId) {
+		if (!this._knownTargets.has(targetInfo.targetId) && targetInfo.targetId !== this._targetId) {
 			this._knownTargets.set(targetInfo.targetId, targetInfo);
 			this._onTargetDiscovered.fire(targetInfo);
 		}

@@ -128,11 +128,11 @@ export function requireSomeCapability(
 }
 
 export function requireHasVsCodeExtension(
-	extensionIds: readonly string[]
+	extensionId: string
 ) {
 	return new Condition(
 		() => {
-			return extensionIds.some(extensionId => vscode.extensions.getExtension(extensionId));
+			return !!vscode.extensions.getExtension(extensionId);
 		},
 		vscode.extensions.onDidChange
 	);

@@ -7,7 +7,7 @@
  * Integration tests for client-provided tool handling through the protocol layer.
  *
  * These tests verify that:
- * - tool_start with client contributor emits only a toolCallStart (no auto-ready)
+ * - tool_start with toolClientId emits only a toolCallStart (no auto-ready)
  * - tool_ready without confirmationTitle transitions to Running (auto-confirmed)
  * - tool_ready with confirmationTitle transitions to PendingConfirmation
  * - toolCallComplete dispatched by the client flows through to the agent
@@ -17,19 +17,16 @@
  */
 
 import assert from 'assert';
-import { ToolCallContributorKind, ToolResultContentType, type ToolCallContributor } from '../../../common/state/sessionState.js';
+import { ToolResultContentType } from '../../../common/state/sessionState.js';
 import {
 	createAndSubscribeSession,
-	defaultChatChannel,
 	dispatchTurnStarted,
-	getAgentHostE2ETestTimeout,
 	getActionEnvelope,
 	IServerHandle,
 	isActionNotification,
 	startServer,
-	stopServer,
 	TestProtocolClient,
-} from '../serverIntegrationTestHelpers.js';
+} from './testHelpers.js';
 
 suite('Protocol WebSocket — Client Tools', function () {
 
@@ -37,13 +34,12 @@ suite('Protocol WebSocket — Client Tools', function () {
 	let client: TestProtocolClient;
 
 	suiteSetup(async function () {
-		this.timeout(getAgentHostE2ETestTimeout(15_000, 60_000));
+		this.timeout(15_000);
 		server = await startServer();
 	});
 
-	suiteTeardown(async function () {
-		this.timeout(getAgentHostE2ETestTimeout(20_000, 50_000));
-		await stopServer(server);
+	suiteTeardown(function () {
+		server.process.kill();
 	});
 
 	setup(async function () {
@@ -56,7 +52,7 @@ suite('Protocol WebSocket — Client Tools', function () {
 		client.close();
 	});
 
-	// ---- Client tool: tool_start with client contributor --------------------
+	// ---- Client tool: tool_start with toolClientId --------------------------
 
 	test('client tool_start emits toolCallStart then toolCallReady (auto-confirmed)', async function () {
 		this.timeout(10_000);
@@ -66,15 +62,15 @@ suite('Protocol WebSocket — Client Tools', function () {
 
 		// Wait for toolCallStart
 		const [toolStartNotif, toolReadyNotif] = await Promise.all([
-			client.waitForNotification(n => isActionNotification(n, 'chat/toolCallStart')),
-			client.waitForNotification(n => isActionNotification(n, 'chat/toolCallReady')),
+			client.waitForNotification(n => isActionNotification(n, 'session/toolCallStart')),
+			client.waitForNotification(n => isActionNotification(n, 'session/toolCallReady')),
 		]);
 		const toolStartAction = getActionEnvelope(toolStartNotif).action as {
 			toolCallId: string;
-			contributor?: ToolCallContributor;
+			toolClientId?: string;
 		};
 		assert.strictEqual(toolStartAction.toolCallId, 'tc-client-1');
-		assert.deepStrictEqual(toolStartAction.contributor, { kind: ToolCallContributorKind.Client, clientId: 'test-client-tool' });
+		assert.strictEqual(toolStartAction.toolClientId, 'test-client-tool');
 
 		const toolReadyAction = getActionEnvelope(toolReadyNotif).action as {
 			toolCallId: string;
@@ -86,9 +82,9 @@ suite('Protocol WebSocket — Client Tools', function () {
 		// Complete the client tool call
 		client.notify('dispatchAction', {
 			clientSeq: 2,
-			channel: defaultChatChannel(sessionUri),
+			channel: sessionUri,
 			action: {
-				type: 'chat/toolCallComplete',
+				type: 'session/toolCallComplete',
 				turnId: 'turn-ct',
 				toolCallId: 'tc-client-1',
 				result: {
@@ -101,7 +97,7 @@ suite('Protocol WebSocket — Client Tools', function () {
 
 		// Wait for turn completion
 		await client.waitForNotification(
-			n => isActionNotification(n, 'chat/turnComplete'),
+			n => isActionNotification(n, 'session/turnComplete'),
 		);
 	});
 
@@ -113,20 +109,20 @@ suite('Protocol WebSocket — Client Tools', function () {
 		const sessionUri = await createAndSubscribeSession(client, 'test-client-perm');
 		dispatchTurnStarted(client, sessionUri, 'turn-cp', 'client-tool-with-permission', 1);
 
-		// Wait for toolCallStart (should have client contributor)
+		// Wait for toolCallStart (should have toolClientId)
 		const toolStartNotif = await client.waitForNotification(
-			n => isActionNotification(n, 'chat/toolCallStart'),
+			n => isActionNotification(n, 'session/toolCallStart'),
 		);
 		const toolStartAction = getActionEnvelope(toolStartNotif).action as {
 			toolCallId: string;
-			contributor?: ToolCallContributor;
+			toolClientId?: string;
 		};
 		assert.strictEqual(toolStartAction.toolCallId, 'tc-client-perm-1');
-		assert.deepStrictEqual(toolStartAction.contributor, { kind: ToolCallContributorKind.Client, clientId: 'test-client-tool' });
+		assert.strictEqual(toolStartAction.toolClientId, 'test-client-tool');
 
 		// Wait for toolCallReady with confirmationTitle (permission flow)
 		const toolReadyNotif = await client.waitForNotification(
-			n => isActionNotification(n, 'chat/toolCallReady'),
+			n => isActionNotification(n, 'session/toolCallReady'),
 		);
 		const toolReadyAction = getActionEnvelope(toolReadyNotif).action as {
 			toolCallId: string;
@@ -141,9 +137,9 @@ suite('Protocol WebSocket — Client Tools', function () {
 		// Approve the permission
 		client.notify('dispatchAction', {
 			clientSeq: 2,
-			channel: defaultChatChannel(sessionUri),
+			channel: sessionUri,
 			action: {
-				type: 'chat/toolCallConfirmed',
+				type: 'session/toolCallConfirmed',
 				turnId: 'turn-cp',
 				toolCallId: 'tc-client-perm-1',
 				approved: true,
@@ -152,7 +148,7 @@ suite('Protocol WebSocket — Client Tools', function () {
 
 		// Wait for turn completion
 		await client.waitForNotification(
-			n => isActionNotification(n, 'chat/turnComplete'),
+			n => isActionNotification(n, 'session/turnComplete'),
 		);
 	});
 
@@ -166,7 +162,7 @@ suite('Protocol WebSocket — Client Tools', function () {
 
 		// Wait for toolCallStart
 		await client.waitForNotification(
-			n => isActionNotification(n, 'chat/toolCallStart'),
+			n => isActionNotification(n, 'session/toolCallStart'),
 		);
 
 		// Dispatch a synthetic tool_ready without confirmationTitle via
@@ -174,9 +170,9 @@ suite('Protocol WebSocket — Client Tools', function () {
 		// tool_ready that was generated by the event mapper.
 		client.notify('dispatchAction', {
 			clientSeq: 2,
-			channel: defaultChatChannel(sessionUri),
+			channel: sessionUri,
 			action: {
-				type: 'chat/toolCallComplete',
+				type: 'session/toolCallComplete',
 				turnId: 'turn-ra',
 				toolCallId: 'tc-client-1',
 				result: {
@@ -188,7 +184,7 @@ suite('Protocol WebSocket — Client Tools', function () {
 		});
 
 		await client.waitForNotification(
-			n => isActionNotification(n, 'chat/turnComplete'),
+			n => isActionNotification(n, 'session/turnComplete'),
 		);
 	});
 });

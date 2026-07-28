@@ -6,7 +6,6 @@
 import { BasePromptElementProps, PromptElement, PromptSizing, UserMessage } from '@vscode/prompt-tsx';
 import { ChatCompletionContentPartKind, ChatRole } from '@vscode/prompt-tsx/dist/base/output/rawTypes';
 import type { ChatRequestEditedFileEvent } from 'vscode';
-import { isXAiFamily } from '../../../../platform/endpoint/common/chatModelCapabilities';
 import { IEndpointProvider } from '../../../../platform/endpoint/common/endpointProvider';
 import { IFileSystemService } from '../../../../platform/filesystem/common/fileSystemService';
 import { IChatEndpoint } from '../../../../platform/networking/common/networking';
@@ -48,7 +47,7 @@ class CopilotCLIAgentUserMessage extends PromptElement<AgentUserMessageProps> {
 
 	async render(state: void, sizing: PromptSizing) {
 		const query = this.props.request;
-		const shouldUseUserQuery = isXAiFamily(this.props.endpoint);
+		const shouldUseUserQuery = this.props.endpoint.family.startsWith('grok-code');
 
 		// Files & folders will not be added as regular attachments, as those will be handed by SDK.
 		// We merely add a <attachments> tag to signal that there are file/folder attachments.
@@ -69,7 +68,7 @@ class CopilotCLIAgentUserMessage extends PromptElement<AgentUserMessageProps> {
 		const hasVariables = resourceVariables.hasVariables() || nonResourceVariables.hasVariables();
 		const hasEditedFileEvents = (this.props.editedFileEvents?.length ?? 0) > 0;
 		const hasCustomContext = hasVariables || hasEditedFileEvents;
-		const promptVariable = resourceVariables.find(v => isPromptFile(v.reference));
+		const promptVariable = resourceVariables.find(v => isPromptFile(v));
 		// If we have a prompt file, we want to direct the model to follow instructions in that file.
 		// Otherwise we add a generic reminder to only use the context if its relevant.
 		// Also today we have a generic prompt that reads `Implement this.` and we have attachments.
@@ -125,20 +124,15 @@ export async function generateUserPrompt(request: ChatRequest, prompt: string | 
 		editedFileEvents: request.editedFileEvents,
 	});
 
-	// Copilot CLI only accepts a plain text prompt. Any non-text content (e.g. images) is delivered
-	// separately to the SDK as attachments, so we only gather the text parts of the user messages here
-	// and ignore everything else. We must not fail the whole request when the rendered structure is not
-	// purely text or when it is empty (e.g. the prompt was empty or was entirely pruned to fit the token
-	// budget), as throwing would break the agent entirely (see #323696).
-	const text = messages
-		.filter(message => message.role === ChatRole.User)
-		.flatMap(message => message.content)
-		.filter(part => part.type === ChatCompletionContentPartKind.Text)
-		.map(part => part.text)
-		.join('');
+	const userMessages = messages.filter(message => message.role === ChatRole.User);
+	if (userMessages.length > 0) {
+		const textParts = userMessages.flatMap(message => message.content);
+		if (textParts.every(part => part.type === ChatCompletionContentPartKind.Text)) {
+			return textParts.map(part => part.text).join('');
+		}
+	}
+	throw new Error(`[CopilotCLISession] Unexpected generated prompt structure.`);
 
-	// Fall back to the original prompt when nothing was rendered so we never send an empty prompt.
-	return text || prompt || request.prompt || '';
 }
 
 async function renderResourceVariables(chatVariables: ChatVariablesCollection, fileSystemService: IFileSystemService, promptPathRepresentationService: IPromptPathRepresentationService): Promise<PromptElement[]> {
@@ -178,7 +172,7 @@ async function renderResourceVariables(chatVariables: ChatVariablesCollection, f
 		if (!URI.isUri(uri)) {
 			return;
 		}
-		if (uri.scheme === Schemas.untitled || isPromptFile(variable.reference) || isScmEntry(uri)) {
+		if (uri.scheme === Schemas.untitled || isPromptFile(variable) || isScmEntry(uri)) {
 			// If its an untitled document, we always include a summary, as CLI cannot read untitled documents.
 			// Similarly prompt file contents need to be included in the prompt.
 			// Except when its attached as a regular file (but in that case `isPromptFile` would return false).

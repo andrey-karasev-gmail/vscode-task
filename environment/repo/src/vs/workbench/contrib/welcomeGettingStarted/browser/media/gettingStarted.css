@@ -157,10 +157,6 @@
 	margin-bottom: 32px;
 }
 
-.monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories > .gettingStartedCategoriesContainer > .categories-column > .recently-opened {
-	margin-bottom: var(--vscode-spacing-size80);
-}
-
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories > .gettingStartedCategoriesContainer > .categories-column-left {
 	grid-area: left-column;
 }
@@ -191,8 +187,8 @@
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories .category-title {
 	margin: 4px 0 4px;
-	font-size: var(--vscode-bodyFontSize);
-	font-weight: var(--vscode-agents-fontWeight-semiBold);
+	font-size: 14px;
+	font-weight: 500;
 	text-align: left;
 	display: inline-block;
 	overflow: hidden;
@@ -208,7 +204,7 @@
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category.no-progress {
-	padding: 4px 4px 4px 6px;
+	padding: 3px 6px;
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .getting-started-category.no-progress .category-progress {
@@ -251,8 +247,8 @@
 	right: 0;
 	top: 50%;
 	transform: translateY(-50%);
-	padding: 4px;
-	border-radius: var(--vscode-cornerRadius-small);
+	padding: 3px;
+	border-radius: 5px;
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories .recently-opened li {
@@ -316,11 +312,11 @@
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category {
 	width: calc(100% - 16px);
-	font-size: var(--vscode-bodyFontSize);
+	font-size: 13px;
 	box-sizing: border-box;
 	line-height: normal;
-	margin: 8px 8px 8px 0;
-	padding: 4px 6px;
+	margin: 8px 8px 8px 1px;
+	padding: 3px 6px 6px;
 	text-align: left;
 }
 
@@ -344,7 +340,7 @@
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category .description-content > .codicon {
-	padding-right: 2px;
+	padding-right: 1px;
 	font-size: 16px;
 }
 
@@ -355,41 +351,32 @@
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category .new-badge {
 	justify-self: flex-end;
 	align-self: flex-start;
-	border-radius: var(--vscode-cornerRadius-small);
+	border-radius: 4px;
 	padding: 2px 4px;
 	margin: 4px;
-	font-size: var(--vscode-bodyFontSize-xSmall);
+	font-size: 11px;
 	white-space: nowrap;
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category .featured-badge {
-	position: absolute;
-	top: 0;
-	left: 0;
-	z-index: 1;
+	position: relative;
+	top: -4px;
+	left: -8px;
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category .featured {
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	width: 20px;
-	height: 20px;
-	border-top-left-radius: var(--vscode-cornerRadius-medium, 6px);
-	border-bottom-right-radius: var(--vscode-cornerRadius-medium, 6px);
-	background-color: var(--vscode-activityBarBadge-background);
+	border-top: 30px solid var(--vscode-activityBarBadge-background);
+	width: 30px;
 	box-sizing: border-box;
+	height: 20px;
+	border-right: 40px solid transparent;
+	position: absolute;
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category .featured .featured-icon {
-	top: 0;
-	left: 0;
-	padding-right: 0;
-	font-size: 12px;
-	line-height: 12px;
-	height: 20px;
-	display: flex;
-	align-items: center;
+	top: -30px;
+	left: 4px;
+	font-size: 14px;
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlide .getting-started-category .codicon.hide-category-button {
@@ -414,7 +401,7 @@
 	padding-right: 8px;
 	max-width: 24px;
 	max-height: 24px;
-	border-radius: var(--vscode-cornerRadius-small);
+	border-radius: 4px;
 	position: relative;
 	top: auto;
 }
@@ -946,6 +933,7 @@
 	cursor: pointer;
 	font-family: inherit;
 	font-size: 13px;
+	margin-bottom: 20px;
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories > .gettingStartedCategoriesContainer .index-list.start-container {
@@ -1117,6 +1105,10 @@
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer button.button-link {
 	border: inherit;
+}
+
+.monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories .progress-bar-outer {
+	background-color: var(--vscode-welcomePage-progress-background);
 }
 
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories .progress-bar-inner {

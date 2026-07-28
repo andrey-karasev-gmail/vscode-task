@@ -27,7 +27,6 @@ import type { IToolCallLoopResult } from '../../intents/node/toolCallingLoop';
 import { SearchSubagentToolCallingLoop, isContextOverflowBadRequest } from '../../prompt/node/searchSubagentToolCallingLoop';
 import { ToolName } from '../common/toolNames';
 import { CopilotToolMode, ICopilotTool, ICopilotToolCtor, ToolRegistry } from '../common/toolsRegistry';
-import { stripFinalAnswerTags, updateSubagentInvocation } from './subagentToolUtils';
 import { assertFileOkForTool, isFileExternalAndNeedsConfirmation } from './toolUtils';
 
 export interface ISearchSubagentParams {
@@ -71,7 +70,6 @@ export function mapLoopResponseToText(result: IToolCallLoopResult): string {
 class SearchSubagentTool implements ICopilotTool<ISearchSubagentParams> {
 	public static readonly toolName = ToolName.SearchSubagent;
 	public static readonly nonDeferred = true;
-	protected readonly toolName: ToolName = ToolName.SearchSubagent;
 	private _inputContext: IBuildPromptContext | undefined;
 
 	constructor(
@@ -122,12 +120,11 @@ class SearchSubagentTool implements ICopilotTool<ISearchSubagentParams> {
 
 		const request = this._inputContext!.request!;
 		const parentSessionId = this._inputContext?.conversation?.sessionId ?? generateUuid();
-		const parentToolCallId = options.chatStreamToolCallId;
 		// Generate a stable session ID for this subagent invocation that will be used:
 		// 1. As subAgentInvocationId in the subagent's tool context
 		// 2. As subAgentInvocationId in toolMetadata for parent trajectory linking
 		// 3. As the session_id in the subagent's own trajectory
-		const subAgentInvocationId = parentToolCallId ?? generateUuid();
+		const subAgentInvocationId = generateUuid();
 
 		const toolCallLimit = this.configurationService.getExperimentBasedConfig(ConfigKey.Advanced.SearchSubagentToolCallLimit, this.experimentationService);
 		const thoroughnessEnabled = this.configurationService.getExperimentBasedConfig(ConfigKey.Advanced.SearchSubagentThoroughnessEnabled, this.experimentationService);
@@ -143,7 +140,7 @@ class SearchSubagentTool implements ICopilotTool<ISearchSubagentParams> {
 			location: request.location,
 			promptText: options.input.query,
 			subAgentInvocationId: subAgentInvocationId,
-			parentToolCallId,
+			parentToolCallId: options.chatStreamToolCallId,
 			parentHeaderRequestId: this._inputContext?.parentHeaderRequestId,
 			parentModelCallId: this._inputContext?.parentModelCallId,
 			topLevelTurnId: this._inputContext?.requestId,
@@ -154,13 +151,6 @@ class SearchSubagentTool implements ICopilotTool<ISearchSubagentParams> {
 			this._inputContext.stream,
 			part => part instanceof ChatToolInvocationPart || part instanceof ChatResponseTextEditPart || part instanceof ChatResponseNotebookEditPart
 		);
-		const modelName = await loop.getModelName();
-		updateSubagentInvocation(stream, parentToolCallId, this.toolName, {
-			description: options.input.description,
-			agentName: 'search',
-			prompt: options.input.query,
-			modelName,
-		});
 
 		// Create a new capturing token to group this search subagent and all its nested tool calls
 		// Similar to how DefaultIntentRequestHandler does it
@@ -187,8 +177,7 @@ class SearchSubagentTool implements ICopilotTool<ISearchSubagentParams> {
 			description: options.input.description,
 			// The subAgentInvocationId links this tool call to the subagent's trajectory
 			subAgentInvocationId: subAgentInvocationId,
-			agentName: 'search',
-			modelName,
+			agentName: 'search'
 		};
 
 		let subagentResponse: string;
@@ -202,14 +191,7 @@ class SearchSubagentTool implements ICopilotTool<ISearchSubagentParams> {
 			subagentResponse = CONTEXT_OVERFLOW_FALLBACK;
 		}
 		// Parse and hydrate code snippets from <final_answer> tags
-		const hydratedResponse = stripFinalAnswerTags(await this.parseFinalAnswerAndHydrate(subagentResponse, cwd, options.workingDirectory, token));
-		updateSubagentInvocation(stream, parentToolCallId, this.toolName, {
-			description: options.input.description,
-			agentName: 'search',
-			prompt: options.input.query,
-			modelName,
-			result: hydratedResponse,
-		});
+		const hydratedResponse = await this.parseFinalAnswerAndHydrate(subagentResponse, cwd, options.workingDirectory, token);
 
 		// toolMetadata will be automatically included in exportAllPromptLogsAsJsonCommand
 		const result = new ExtendedLanguageModelToolResult([new LanguageModelTextPart(hydratedResponse)]);
@@ -320,7 +302,6 @@ class SearchSubagentTool implements ICopilotTool<ISearchSubagentParams> {
 class ExploreSubagentTool extends (SearchSubagentTool as new (...args: never[]) => SearchSubagentTool) {
 	public static readonly toolName = ToolName.ExploreSubagent;
 	public static readonly nonDeferred = true;
-	protected override readonly toolName: ToolName = ToolName.ExploreSubagent;
 }
 
 ToolRegistry.registerTool(SearchSubagentTool);

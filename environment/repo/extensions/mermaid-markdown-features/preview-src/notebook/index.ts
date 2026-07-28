@@ -41,7 +41,8 @@ export async function activate(ctx: RendererContext<void>) {
 			mermaid.initialize(buildMermaidConfig(extensionConfig, themeTracker));
 			diagramManager.updateConfig(extensionConfig);
 
-			const temp = new DOMParser().parseFromString(result, 'text/html').body;
+			const temp = document.createElement('div');
+			temp.innerHTML = result;
 			renderMermaidBlocksInElement(temp, (mermaidContainer, content, _contentHash, isError) => {
 				const liveEl = shadowRoot?.getElementById(mermaidContainer.id);
 				if (liveEl) {

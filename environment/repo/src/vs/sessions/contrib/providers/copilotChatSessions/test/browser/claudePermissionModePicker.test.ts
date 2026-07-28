@@ -68,9 +68,8 @@ function createPicker(
 			capturedOnSelect = delegate.onSelect as (item: IPermissionModeItem) => void;
 		},
 	});
-	const sessionObs = observableValue<IActiveSession | undefined>('activeSession', activeSession);
 	instantiationService.stub(ISessionsManagementService, {
-		activeSession: sessionObs,
+		activeSession: observableValue<IActiveSession | undefined>('activeSession', activeSession),
 	} as unknown as ISessionsManagementService);
 	instantiationService.stub(ISessionsProvidersService, {
 		onDidChangeProviders: Event.None,
@@ -84,7 +83,7 @@ function createPicker(
 	}
 	instantiationService.stub(IConfigurationService, configService);
 
-	const picker = disposables.add(instantiationService.createInstance(ClaudePermissionModePicker, sessionObs));
+	const picker = disposables.add(instantiationService.createInstance(ClaudePermissionModePicker));
 
 	return {
 		picker,

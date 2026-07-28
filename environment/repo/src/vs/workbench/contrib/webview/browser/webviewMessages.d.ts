@@ -7,19 +7,18 @@ import type { IMouseWheelEvent } from '../../../../base/browser/mouseEvent.js';
 import type { WebviewStyles } from './webview.js';
 
 type KeyEvent = {
-	readonly key: string;
-	readonly keyCode: number;
-	readonly code: string;
-	readonly shiftKey: boolean;
-	readonly altKey: boolean;
-	readonly ctrlKey: boolean;
-	readonly metaKey: boolean;
-	readonly repeat: boolean;
-	readonly isTrusted: boolean;
+	key: string;
+	keyCode: number;
+	code: string;
+	shiftKey: boolean;
+	altKey: boolean;
+	ctrlKey: boolean;
+	metaKey: boolean;
+	repeat: boolean;
 }
 
 type WebViewDragEvent = {
-	readonly shiftKey: boolean;
+	shiftKey: boolean;
 }
 
 export type FromWebviewMessage = {

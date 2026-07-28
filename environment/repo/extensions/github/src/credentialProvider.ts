@@ -12,8 +12,7 @@ const EmptyDisposable: Disposable = { dispose() { } };
 class GitHubCredentialProvider implements CredentialsProvider {
 
 	async getCredentials(host: Uri): Promise<Credentials | undefined> {
-		const hostname = host.authority.replace(/:\d+$/, '').toLowerCase();
-		if (hostname !== 'github.com') {
+		if (!/github\.com/i.test(host.authority)) {
 			return;
 		}
 

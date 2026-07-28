@@ -9,14 +9,15 @@ import { Iterable } from '../../../../../base/common/iterator.js';
 import { parse as parseJSONC } from '../../../../../base/common/json.js';
 import { untildify } from '../../../../../base/common/labels.js';
 import { Disposable, DisposableStore } from '../../../../../base/common/lifecycle.js';
+import { ResourceSet } from '../../../../../base/common/map.js';
 import { equals } from '../../../../../base/common/objects.js';
-import { autorun, derived, derivedOpts, IObservable, IReader, ISettableObservable, ITransaction, observableFromEvent, ObservablePromise, observableSignal, observableValue, transaction } from '../../../../../base/common/observable.js';
+import { autorun, derived, derivedOpts, IObservable, ISettableObservable, ITransaction, observableFromEvent, observableSignalFromEvent, ObservablePromise, observableSignal, observableValue, transaction } from '../../../../../base/common/observable.js';
 import {
 	posix,
 	win32
 } from '../../../../../base/common/path.js';
 import {
-	basename, isEqual, isEqualOrParent, joinPath
+	basename, isEqualOrParent, joinPath
 } from '../../../../../base/common/resources.js';
 import { hasKey } from '../../../../../base/common/types.js';
 import { URI } from '../../../../../base/common/uri.js';
@@ -35,15 +36,12 @@ import { ExtensionIdentifier, IExtensionManifest } from '../../../../../platform
 import { SyncDescriptor } from '../../../../../platform/instantiation/common/descriptors.js';
 import { Registry } from '../../../../../platform/registry/common/platform.js';
 import {
-	resolvePluginComponentDirs,
-	getPluginManifestComponent,
-	readPluginSkills,
+	parseComponentPathConfig,
+	resolveComponentDirs,
+	readSkills,
 	readMarkdownComponents,
-	readPluginManifest,
-	readPluginMcpServers,
 	parseMcpServerDefinitionMap,
 	detectPluginFormat,
-	type PluginComponent,
 	type IPluginFormatConfig,
 	type IParsedHookGroup,
 } from '../../../../../platform/agentPlugins/common/pluginParsers.js';
@@ -53,10 +51,10 @@ import { IPathService } from '../../../../services/path/common/pathService.js';
 import { ChatConfiguration } from '../constants.js';
 import { ContributionEnablementState, EnablementModel, IEnablementModel } from '../enablement.js';
 import { HookType } from '../promptSyntax/hookTypes.js';
-import { AgentPluginCollisionEnablementModel, getAgentPluginPolicyId, getCanonicalAgentPluginCollisionGroups, getSortedAgentPlugins, IDiscoveredAgentPlugins, isAgentPluginBlockedByPolicy } from './agentPluginEnablement.js';
 import { IAgentPluginRepositoryService } from './agentPluginRepositoryService.js';
-import { AgentPluginDiscoveryPriority, agentPluginDiscoveryRegistry, IAgentPlugin, IAgentPluginDiscovery, IAgentPluginHook, IAgentPluginInstruction, IAgentPluginService } from './agentPluginService.js';
+import { agentPluginDiscoveryRegistry, IAgentPlugin, IAgentPluginDiscovery, IAgentPluginHook, IAgentPluginInstruction, IAgentPluginMcpServerDefinition, IAgentPluginService } from './agentPluginService.js';
 import { IMarketplacePlugin, IPluginMarketplaceService } from './pluginMarketplaceService.js';
+import { type IMarketplaceReference, parseMarketplaceReferences, readConfiguredMarketplaces } from './marketplaceReference.js';
 
 // Re-export shared helpers so existing consumers (including tests) continue to work.
 export { shellQuotePluginRootInCommand, resolveMcpServersMap, convertBareEnvVarsToVsCodeSyntax } from '../../../../../platform/agentPlugins/common/pluginParsers.js';
@@ -100,19 +98,21 @@ export class AgentPluginService extends Disposable implements IAgentPluginServic
 		@IInstantiationService instantiationService: IInstantiationService,
 		@IConfigurationService configurationService: IConfigurationService,
 		@IStorageService storageService: IStorageService,
+		@IPluginMarketplaceService pluginMarketplaceService: IPluginMarketplaceService,
 		@ILogService logService: ILogService,
 	) {
 		super();
 
-		const baseEnablementModel = this._register(new EnablementModel('agentPlugins.enablement', storageService));
+		this.enablementModel = this._register(new EnablementModel('agentPlugins.enablement', storageService));
 
 		const pluginsEnabled = observableConfigValue(ChatConfiguration.PluginsEnabled, true, configurationService);
 
-		const discoveries: IAgentPluginDiscoveryWithPriority[] = [];
-		for (const registration of agentPluginDiscoveryRegistry.getAll()) {
-			const discovery = instantiationService.createInstance(registration.descriptor);
+		const discoveries: IAgentPluginDiscovery[] = [];
+		for (const descriptor of agentPluginDiscoveryRegistry.getAll()) {
+			const discovery = instantiationService.createInstance(descriptor);
 			this._register(discovery);
-			discoveries.push({ discovery, priority: registration.priority, order: registration.order });
+			discoveries.push(discovery);
+			discovery.start(this.enablementModel);
 		}
 
 		// Policy-driven enforcement, applied after discovery so that enterprise
@@ -122,34 +122,17 @@ export class AgentPluginService extends Disposable implements IAgentPluginServic
 			Event.filter(configurationService.onDidChangeConfiguration, e => e.affectsConfiguration(ChatConfiguration.EnabledPlugins)),
 			() => configurationService.inspect<Record<string, boolean>>(ChatConfiguration.EnabledPlugins).policyValue,
 		);
-
-		const collisionGroups = derived(reader => {
-			if (!pluginsEnabled.read(reader)) {
-				return new Map<string, readonly string[]>();
-			}
-			const discoveredPlugins = readDiscoveredAgentPlugins(discoveries, reader);
-			if (!discoveredPlugins) {
-				return new Map<string, readonly string[]>();
-			}
-			const policy = enabledPluginsPolicy.read(reader);
-			return getCanonicalAgentPluginCollisionGroups(discoveredPlugins, plugin => isAgentPluginBlockedByPolicy(plugin, policy));
-		});
-
-		this.enablementModel = new AgentPluginCollisionEnablementModel(baseEnablementModel, collisionGroups);
-
-		for (const { discovery } of discoveries) {
-			discovery.start(this.enablementModel);
-		}
+		const strictMarketplaces = observableConfigValue<boolean>(ChatConfiguration.StrictMarketplaces, false, configurationService);
+		// Re-evaluate marketplace trust when the policy-delivered extra
+		// marketplaces change (consulted under strict mode).
+		const extraMarketplacesChanged = observableSignalFromEvent('extraMarketplaces',
+			Event.filter(configurationService.onDidChangeConfiguration, e => e.affectsConfiguration(ChatConfiguration.ExtraMarketplaces)));
 
 		this.plugins = derived(read => {
 			if (!pluginsEnabled.read(read)) {
 				return [];
 			}
-			const discoveredPlugins = readDiscoveredAgentPlugins(discoveries, read);
-			if (!discoveredPlugins) {
-				return [];
-			}
-			return getSortedAgentPlugins(discoveredPlugins);
+			return this._dedupeAndSort(discoveries.flatMap(d => d.plugins.read(read)));
 		});
 
 		// Mark policy-blocked plugins rather than hiding them: a blocked plugin
@@ -158,34 +141,80 @@ export class AgentPluginService extends Disposable implements IAgentPluginServic
 		this._register(autorun(reader => {
 			const plugins = this.plugins.read(reader);
 			const policy = enabledPluginsPolicy.read(reader);
+			const strict = strictMarketplaces.read(reader);
+			extraMarketplacesChanged.read(reader);
+			const trustedExtras = strict
+				? parseMarketplaceReferences(readConfiguredMarketplaces(configurationService).extraValues)
+				: [];
 			transaction(tx => {
 				for (const plugin of plugins) {
-					const blocked = isAgentPluginBlockedByPolicy(plugin, policy);
-					if (setPolicyBlocked(plugin, blocked, tx) && blocked) {
-						logService.debug(`[AgentPluginService] Plugin '${getAgentPluginPolicyId(plugin) ?? plugin.uri.toString()}' blocked — disabled by ChatEnabledPlugins policy`);
-					}
+					setPolicyBlocked(plugin, this._isBlockedByPolicy(plugin, policy, strict, trustedExtras, pluginMarketplaceService, logService), tx);
 				}
 			});
 		}));
 	}
-}
 
-interface IAgentPluginDiscoveryWithPriority {
-	readonly discovery: IAgentPluginDiscovery;
-	readonly priority: AgentPluginDiscoveryPriority;
-	readonly order: number;
-}
-
-function readDiscoveredAgentPlugins(discoveries: readonly IAgentPluginDiscoveryWithPriority[], reader: IReader): readonly IDiscoveredAgentPlugins[] | undefined {
-	const result: IDiscoveredAgentPlugins[] = [];
-	for (const { discovery, priority, order } of discoveries) {
-		const plugins = discovery.plugins.read(reader);
-		if (!plugins) {
-			return undefined;
+	/**
+	 * Determines whether a plugin is blocked by enterprise policy:
+	 * - If `chat.plugins.enabledPlugins` (policy-managed via `ChatEnabledPlugins`)
+	 *   is set, only plugins whose ID appears with value `true` are allowed.
+	 * - If `chat.plugins.strictMarketplaces` is on, only plugins from a
+	 *   marketplace listed in `chat.plugins.extraMarketplaces` are allowed.
+	 *
+	 * Plugins without a marketplace provenance (e.g. user-configured filesystem
+	 * paths from `chat.pluginLocations`) are never blocked — they are user-side
+	 * concerns outside the enterprise enforcement boundary. Copilot-CLI-installed
+	 * plugins under `~/.copilot/installed-plugins/<marketplace>/<plugin>/` are
+	 * gated using their install-path identity even when they lack rich
+	 * marketplace metadata.
+	 */
+	private _isBlockedByPolicy(
+		plugin: IAgentPlugin,
+		enabledPluginsPolicy: Record<string, boolean> | undefined,
+		strictMarketplaces: boolean,
+		trustedExtras: readonly IMarketplaceReference[],
+		pluginMarketplaceService: IPluginMarketplaceService,
+		logService: ILogService,
+	): boolean {
+		const identity = getPolicyIdentity(plugin);
+		if (!identity) {
+			return false;
 		}
-		result.push({ plugins, priority, order });
+		const pluginId = `${identity.name}@${identity.marketplace}`;
+		if (enabledPluginsPolicy && Object.keys(enabledPluginsPolicy).length > 0) {
+			if (enabledPluginsPolicy[pluginId] !== true) {
+				logService.debug(`[AgentPluginService] Plugin '${pluginId}' blocked — not enabled by ChatEnabledPlugins policy`);
+				return true;
+			}
+		}
+		if (strictMarketplaces) {
+			const trusted = identity.marketplaceReference
+				? pluginMarketplaceService.isMarketplaceTrusted(identity.marketplaceReference)
+				: isCliBucketTrusted(identity.marketplace, trustedExtras);
+			if (!trusted) {
+				logService.debug(`[AgentPluginService] Plugin '${pluginId}' blocked — marketplace not trusted under strict mode`);
+				return true;
+			}
+		}
+		return false;
 	}
-	return result;
+
+	private _dedupeAndSort(plugins: readonly IAgentPlugin[]): readonly IAgentPlugin[] {
+		const unique: IAgentPlugin[] = [];
+		const seen = new ResourceSet();
+
+		for (const plugin of plugins) {
+			if (seen.has(plugin.uri)) {
+				continue;
+			}
+
+			seen.add(plugin.uri);
+			unique.push(plugin);
+		}
+
+		unique.sort((a, b) => a.uri.toString().localeCompare(b.uri.toString()));
+		return unique;
+	}
 }
 
 /**
@@ -202,16 +231,75 @@ interface PluginEntry extends IAgentPlugin {
  * for any {@link IAgentPlugin}; entries without a settable observable (e.g. test
  * doubles) are ignored.
  */
-function setPolicyBlocked(plugin: IAgentPlugin, blocked: boolean, tx: ITransaction): boolean {
+function setPolicyBlocked(plugin: IAgentPlugin, blocked: boolean, tx: ITransaction): void {
 	const obs = plugin.policyBlocked as ISettableObservable<boolean> | undefined;
 	if (obs && typeof obs.set === 'function') {
-		if (obs.get() === blocked) {
-			return false;
-		}
 		obs.set(blocked, tx);
-		return true;
 	}
-	return false;
+}
+
+/**
+ * The policy-relevant identity of a plugin, used to gate against
+ * `chat.plugins.enabledPlugins` and `chat.plugins.strictMarketplaces`. Returns
+ * `undefined` for plugins that aren't subject to enterprise policy (e.g.
+ * user-configured filesystem entries, extension-contributed plugins).
+ */
+interface IPolicyIdentity {
+	readonly name: string;
+	readonly marketplace: string;
+	readonly marketplaceReference?: IMarketplaceReference;
+}
+
+/** Path fragment that identifies a Copilot-CLI-installed plugin. Mirrored by `_resolveEnterprisePluginId`. */
+const COPILOT_CLI_INSTALL_PATH_FRAGMENT = '/.copilot/installed-plugins/';
+
+function getPolicyIdentity(plugin: IAgentPlugin): IPolicyIdentity | undefined {
+	const m = plugin.fromMarketplace;
+	if (m) {
+		return { name: m.name, marketplace: m.marketplace, marketplaceReference: m.marketplaceReference };
+	}
+	// Copilot-CLI-installed plugins live at `~/.copilot/installed-plugins/<marketplace>/<plugin>/`.
+	// We honor enterprise policy for those by deriving the identity from the install path,
+	// using the same convention as `_resolveEnterprisePluginId`. The reserved `_direct` bucket
+	// means "not from a marketplace" and is therefore not gated.
+	if (plugin.uri.scheme !== 'file') {
+		return undefined;
+	}
+	const idx = plugin.uri.path.indexOf(COPILOT_CLI_INSTALL_PATH_FRAGMENT);
+	if (idx === -1) {
+		return undefined;
+	}
+	const segments = plugin.uri.path.slice(idx + COPILOT_CLI_INSTALL_PATH_FRAGMENT.length).split('/').filter(s => s.length > 0);
+	if (segments.length !== 2) {
+		return undefined;
+	}
+	const [marketplace, name] = segments;
+	if (marketplace === '_direct') {
+		return undefined;
+	}
+	return { name, marketplace };
+}
+
+/**
+ * Under strict mode, decide whether a Copilot-CLI-installed plugin's bucket
+ * name (the `<marketplace>` segment of its install path) corresponds to a
+ * trusted marketplace listed in `chat.plugins.extraMarketplaces`. Uses
+ * heuristics covering common CLI bucket-naming conventions (GitHub repo name,
+ * shorthand `owner/repo`, raw reference value, canonical id tail).
+ */
+function isCliBucketTrusted(bucket: string, trustedExtras: readonly IMarketplaceReference[]): boolean {
+	return trustedExtras.some(ref => {
+		if (ref.githubRepo && ref.githubRepo.split('/').pop() === bucket) {
+			return true;
+		}
+		if (ref.displayLabel === bucket || ref.displayLabel.endsWith(`/${bucket}`)) {
+			return true;
+		}
+		if (ref.canonicalId.endsWith(`/${bucket}`) || ref.canonicalId.endsWith(`/${bucket}.git`)) {
+			return true;
+		}
+		return false;
+	});
 }
 
 /**
@@ -252,8 +340,8 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 
 	private readonly _pluginEntries = new Map<string, { plugin: PluginEntry; store: DisposableStore; format: IPluginFormatConfig }>();
 
-	private readonly _plugins = observableValue<readonly IAgentPlugin[] | undefined>('discoveredAgentPlugins', undefined);
-	public readonly plugins: IObservable<readonly IAgentPlugin[] | undefined> = this._plugins;
+	private readonly _plugins = observableValue<readonly IAgentPlugin[]>('discoveredAgentPlugins', []);
+	public readonly plugins: IObservable<readonly IAgentPlugin[]> = this._plugins;
 
 	private _discoverVersion = 0;
 	protected _enablementModel!: IEnablementModel;
@@ -271,8 +359,8 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 
 	protected async _refreshPlugins(): Promise<void> {
 		const version = ++this._discoverVersion;
-		const plugins = await this._discoverAndBuildPlugins(version);
-		if (!this._isCurrentRefresh(version)) {
+		const plugins = await this._discoverAndBuildPlugins();
+		if (version !== this._discoverVersion || this._store.isDisposed) {
 			return;
 		}
 
@@ -282,44 +370,24 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 	/** Subclasses return plugin sources to discover. */
 	protected abstract _discoverPluginSources(): Promise<readonly IPluginSource[]>;
 
-	private async _discoverAndBuildPlugins(version: number): Promise<readonly IAgentPlugin[]> {
+	private async _discoverAndBuildPlugins(): Promise<readonly IAgentPlugin[]> {
 		const sources = await this._discoverPluginSources();
-		if (!this._isCurrentRefresh(version)) {
-			return [];
-		}
-
 		const plugins: IAgentPlugin[] = [];
 		const seenPluginUris = new Set<string>();
-		const attemptedPluginUris = new Set<string>();
 
 		for (const source of sources) {
 			const key = source.uri.toString();
-			if (!attemptedPluginUris.has(key)) {
-				attemptedPluginUris.add(key);
-				try {
-					const format = await detectPluginFormat(source.uri, this._fileService);
-					if (!this._isCurrentRefresh(version)) {
-						return [];
-					}
-					const plugin = await this._toPlugin(source.uri, format, source.fromMarketplace, source.repositoryUri, source.remove, version);
-					seenPluginUris.add(key);
-					plugins.push(plugin);
-				} catch (error) {
-					this._logService.warn(`[AgentPluginDiscovery] Rejected plugin '${source.uri.toString()}': ${error instanceof Error ? error.message : String(error)}`);
-				}
+			if (!seenPluginUris.has(key)) {
+				seenPluginUris.add(key);
+				const format = await detectPluginFormat(source.uri, this._fileService);
+				plugins.push(await this._toPlugin(source.uri, format, source.fromMarketplace, source.repositoryUri, source.remove));
 			}
 		}
 
-		if (this._isCurrentRefresh(version)) {
-			this._disposePluginEntriesExcept(seenPluginUris);
-		}
+		this._disposePluginEntriesExcept(seenPluginUris);
 
 		plugins.sort((a, b) => a.uri.toString().localeCompare(b.uri.toString()));
 		return plugins;
-	}
-
-	private _isCurrentRefresh(version: number): boolean {
-		return version === this._discoverVersion && !this._store.isDisposed;
 	}
 
 	protected async _pathExists(resource: URI): Promise<boolean> {
@@ -331,18 +399,14 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 		}
 	}
 
-	private async _toPlugin(uri: URI, format: IPluginFormatConfig, fromMarketplace: IMarketplacePlugin | undefined, repositoryUri: URI | undefined, removeCallback: (() => void) | undefined, version: number): Promise<IAgentPlugin> {
+	private async _toPlugin(uri: URI, format: IPluginFormatConfig, fromMarketplace: IMarketplacePlugin | undefined, repositoryUri: URI | undefined, removeCallback: (() => void) | undefined): Promise<IAgentPlugin> {
 		const key = uri.toString();
 		const existing = this._pluginEntries.get(key);
 		if (existing) {
-			if (!this._isCurrentRefresh(version)) {
-				return existing.plugin;
-			}
 			if (existing.format.format !== format.format) {
 				existing.store.dispose();
 				this._pluginEntries.delete(key);
 			} else {
-				existing.plugin.remove = removeCallback;
 				return existing.plugin;
 			}
 		}
@@ -359,21 +423,18 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 		// plugin label (for direct installs that have no marketplace metadata).
 		// Component directories are tracked via observers downstream and
 		// re-read whenever the manifest changes on disk.
-		const initialManifest = await readPluginManifest(uri, format, this._fileService);
+		const initialManifest = await this._readManifest(uri, format);
 		const manifest = observableValue<IPluginManifest | undefined>('agentPluginManifest', initialManifest);
 
 		const observeComponent = <T>(
-			prop: PluginComponent,
+			prop: string,
 			doRead: (uris: readonly URI[]) => Promise<readonly T[]>,
 			tryReadEmbedded?: (section: unknown) => Promise<T[] | undefined>,
-			defaultPath: string = prop,
+			defaultPath = prop,
 		): IObservable<readonly T[]> => {
-			const secondObs = derivedOpts({ equalsFn: equals }, reader => getPluginManifestComponent(format, prop, manifest.read(reader)));
+			const secondObs = derivedOpts({ equalsFn: equals }, reader => manifest.read(reader)?.[prop]);
 
 			const wrapped = derived(reader => {
-				if (format.requiresManifest && !manifest.read(reader)) {
-					return { kind: 'dirs', dirs: [] } as const;
-				}
 				const section = secondObs.read(reader);
 				if (tryReadEmbedded) {
 					if (section && typeof section === 'object' && !Array.isArray(section) && !(hasKey(section, { paths: true }))) {
@@ -381,7 +442,8 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 					}
 				}
 
-				const dirs = resolvePluginComponentDirs(uri, format, prop, defaultPath, section, repositoryUri);
+				const paths = parseComponentPathConfig(section);
+				const dirs = resolveComponentDirs(uri, defaultPath, paths, repositoryUri);
 				for (const d of dirs) {
 					const watcher = this._fileService.createWatcher(d, { recursive: false, excludes: [] });
 					reader.store.add(watcher);
@@ -411,14 +473,14 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 
 		const manifestUri = joinPath(uri, format.manifestPath);
 		const commands = observeComponent('commands', d => readMarkdownComponents(d, this._fileService));
-		const skills = observeComponent('skills', d => readPluginSkills(uri, d, format, this._fileService));
+		const skills = observeComponent('skills', d => readSkills(uri, d, this._fileService));
 		const agents = observeComponent('agents', d => readMarkdownComponents(d, this._fileService));
 		const instructions = observeComponent('rules', d => this._readRules(d));
 		const hooks = observeComponent(
 			'hooks',
 			paths => this._readHooksFromPaths(uri, paths, format),
 			async section => {
-				const userHome = await this._pathService.userHome();
+				const userHome = (await this._pathService.userHome()).fsPath;
 				const workspaceRoot = resolveWorkspaceRoot(uri, this._workspaceContextService);
 				return toAgentPluginHooks(format.parseHooks(manifestUri, section, uri, workspaceRoot, userHome));
 			},
@@ -427,7 +489,7 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 
 		const mcpServerDefinitions = observeComponent(
 			'mcpServers',
-			paths => readPluginMcpServers(uri, paths, format, this._fileService),
+			paths => this._readMcpDefinitionsFromPaths(paths, uri.fsPath, format),
 			async section => parseMcpServerDefinitionMap(manifestUri, { mcpServers: section }, uri.fsPath, format),
 			'.mcp.json',
 		);
@@ -435,37 +497,15 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 		// Re-read the manifest whenever it changes on disk. The initial value
 		// was already populated above before constructing the observable.
 		const readManifest = async () => {
-			try {
-				const latestFormat = await detectPluginFormat(uri, this._fileService);
-				if (latestFormat.format !== format.format) {
-					await this._refreshPlugins();
-					return;
-				}
-				manifest.set(await readPluginManifest(uri, format, this._fileService), undefined);
-			} catch (error) {
-				manifest.set(undefined, undefined);
-				this._logService.warn(`[AgentPluginDiscovery] Rejected updated plugin '${uri.toString()}': ${error instanceof Error ? error.message : String(error)}`);
-			}
+			manifest.set(await this._readManifest(uri, format), undefined);
 		};
 
-		const agentManifestUri = joinPath(uri, 'plugin.json');
-		const rootWatcher = this._fileService.createWatcher(uri, { recursive: false, excludes: [] });
-		store.add(rootWatcher);
-		store.add(rootWatcher.onDidChange(change => {
-			if (change.affects(agentManifestUri)) {
-				void readManifest();
-			}
-		}));
-		store.add(this._fileService.onDidRunOperation(event => {
-			if (isEqual(event.resource, agentManifestUri)) {
-				void readManifest();
-			}
-		}));
-		if (!isEqual(manifestUri, agentManifestUri)) {
-			const manifestWatcher = this._fileService.createWatcher(manifestUri, { recursive: false, excludes: [] });
-			store.add(manifestWatcher);
-			store.add(manifestWatcher.onDidChange(() => readManifest()));
-		}
+		const manifestWatcher = this._fileService.createWatcher(
+			manifestUri,
+			{ recursive: false, excludes: [] },
+		);
+		store.add(manifestWatcher);
+		store.add(manifestWatcher.onDidChange(() => readManifest()));
 
 		const manifestName = typeof initialManifest?.name === 'string' && initialManifest.name.trim()
 			? initialManifest.name.trim()
@@ -473,7 +513,6 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 
 		const plugin: PluginEntry = {
 			uri,
-			format: format.format,
 			label: fromMarketplace?.name ?? manifestName ?? basename(uri),
 			enablement,
 			policyBlocked,
@@ -487,13 +526,17 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 			fromMarketplace,
 		};
 
-		if (this._isCurrentRefresh(version)) {
-			this._pluginEntries.set(key, { store, plugin, format });
-		} else {
-			store.dispose();
-		}
+		this._pluginEntries.set(key, { store, plugin, format });
 
 		return plugin;
+	}
+
+	private async _readManifest(pluginUri: URI, format: IPluginFormatConfig): Promise<IPluginManifest | undefined> {
+		const json = await this._readJsonFile(joinPath(pluginUri, format.manifestPath));
+		if (json && typeof json === 'object' && !Array.isArray(json)) {
+			return json as IPluginManifest;
+		}
+		return undefined;
 	}
 
 	/**
@@ -502,7 +545,7 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 	 * JSON is used.
 	 */
 	private async _readHooksFromPaths(pluginUri: URI, paths: readonly URI[], format: IPluginFormatConfig): Promise<readonly IAgentPluginHook[]> {
-		const userHome = await this._pathService.userHome();
+		const userHome = (await this._pathService.userHome()).fsPath;
 		const workspaceRoot = resolveWorkspaceRoot(pluginUri, this._workspaceContextService);
 		for (const hookPath of paths) {
 			const json = await this._readJsonFile(hookPath);
@@ -515,6 +558,24 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 			}
 		}
 		return [];
+	}
+
+	/**
+	 * Reads MCP server definitions from a list of resolved paths (JSON files).
+	 * Definitions from all files are merged; the first definition for a given
+	 * server name wins.
+	 */
+	private async _readMcpDefinitionsFromPaths(paths: readonly URI[], pluginFsPath: string, format: IPluginFormatConfig): Promise<readonly IAgentPluginMcpServerDefinition[]> {
+		const merged = new Map<string, IAgentPluginMcpServerDefinition>();
+		for (const mcpPath of paths) {
+			const json = await this._readJsonFile(mcpPath);
+			for (const def of parseMcpServerDefinitionMap(mcpPath, json, pluginFsPath, format)) {
+				if (!merged.has(def.name)) {
+					merged.set(def.name, def);
+				}
+			}
+		}
+		return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
 	}
 
 	private async _readJsonFile(uri: URI): Promise<unknown | undefined> {
@@ -1099,8 +1160,6 @@ export class ExtensionAgentPluginDiscovery extends AbstractAgentPluginDiscovery 
 			this._rebuildWhenKeys();
 			scheduler.schedule();
 		});
-
-		scheduler.schedule();
 	}
 
 	private _rebuildWhenKeys(): void {

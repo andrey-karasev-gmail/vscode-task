@@ -36,7 +36,6 @@ import { getLocationBasedViewColors } from '../../../browser/parts/views/viewPan
 import { IViewletViewOptions } from '../../../browser/parts/views/viewsViewlet.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { IViewDescriptorService, IViewsRegistry, Extensions as ViewExtensions } from '../../../common/views.js';
-import { getWorkbenchMenuMotionContextMenuOptions } from '../../../browser/actions/menuMotion.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { VIEW_CONTAINER } from '../../extensions/browser/extensions.contribution.js';
 import { manageExtensionIcon } from '../../extensions/browser/extensionsIcons.js';
@@ -141,8 +140,9 @@ class DropDownActionViewItem extends ActionViewItem {
 		if (actions.length > 0) {
 			actions.pop();
 		}
+		const { left, top, height } = dom.getDomNodePagePosition(this.element);
 		this.contextMenuService.showContextMenu({
-			...getWorkbenchMenuMotionContextMenuOptions(this.element),
+			getAnchor: () => ({ x: left, y: top + height + 10 }),
 			getActions: () => actions,
 			onHide: () => disposeIfDisposable(actions),
 		});

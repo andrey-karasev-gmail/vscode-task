@@ -13,18 +13,20 @@ import { IEditorService } from '../../../../workbench/services/editor/common/edi
 import { GroupsOrder, IEditorGroupsService } from '../../../../workbench/services/editor/common/editorGroupsService.js';
 import { ChatContextKeys } from '../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
 import { CHAT_CATEGORY } from '../../../../workbench/contrib/chat/browser/actions/chatActions.js';
-import { AgentFeedbackState, IAgentFeedbackService } from './agentFeedbackService.js';
+import { IAgentFeedbackService } from './agentFeedbackService.js';
 import { getActiveResourceCandidates } from './agentFeedbackEditorUtils.js';
 import { Menus } from '../../../browser/menus.js';
 import { ICodeReviewService } from '../../codeReview/browser/codeReviewService.js';
 import { getSessionEditorComments } from './sessionEditorComments.js';
+import { ISessionsManagementService } from '../../../services/sessions/common/sessionsManagement.js';
+
 export const submitFeedbackActionId = 'agentFeedbackEditor.action.submit';
 export const navigatePreviousFeedbackActionId = 'agentFeedbackEditor.action.navigatePrevious';
 export const navigateNextFeedbackActionId = 'agentFeedbackEditor.action.navigateNext';
 export const clearAllFeedbackActionId = 'agentFeedbackEditor.action.clearAll';
 export const navigationBearingFakeActionId = 'agentFeedbackEditor.navigation.bearings';
 export const hasSessionEditorComments = new RawContextKey<boolean>('agentFeedbackEditor.hasSessionComments', false);
-export const hasUnsubmittedAgentFeedback = new RawContextKey<boolean>('agentFeedbackEditor.hasUnsubmittedAgentFeedback', false);
+export const hasSessionAgentFeedback = new RawContextKey<boolean>('agentFeedbackEditor.hasAgentFeedback', false);
 export const hasActiveSessionAgentFeedback = new RawContextKey<boolean>('agentFeedbackEditor.hasActiveSessionAgentFeedback', false);
 export const submitActiveSessionFeedbackActionId = 'agentFeedbackEditor.action.submitActiveSession';
 
@@ -37,7 +39,7 @@ abstract class AgentFeedbackEditorAction extends Action2 {
 		});
 	}
 
-	override async run(accessor: ServicesAccessor): Promise<boolean | void> {
+	override async run(accessor: ServicesAccessor): Promise<void> {
 		const editorService = accessor.get(IEditorService);
 		const agentFeedbackService = accessor.get(IAgentFeedbackService);
 		const codeReviewService = accessor.get(ICodeReviewService);
@@ -49,7 +51,7 @@ abstract class AgentFeedbackEditorAction extends Action2 {
 			?? editorService.visibleEditorPanes[0];
 		const candidates = getActiveResourceCandidates(activePane?.input);
 		for (const candidate of candidates) {
-			const sessionResource = agentFeedbackService.getFeedbackSessionResource(candidate)
+			const sessionResource = agentFeedbackService.getSessionForFile(candidate)?.resource
 				?? agentFeedbackService.getMostRecentSessionForResource(candidate);
 			if (!sessionResource) {
 				continue;
@@ -58,6 +60,7 @@ abstract class AgentFeedbackEditorAction extends Action2 {
 			const comments = getSessionEditorComments(
 				sessionResource,
 				agentFeedbackService.getFeedback(sessionResource),
+				codeReviewService.getReviewState(sessionResource).get(),
 				codeReviewService.getPRReviewState(sessionResource).get(),
 			);
 			if (comments.length > 0) {
@@ -66,7 +69,7 @@ abstract class AgentFeedbackEditorAction extends Action2 {
 		}
 	}
 
-	abstract runWithSession(accessor: ServicesAccessor, sessionResource: URI): Promise<boolean | void> | boolean | void;
+	abstract runWithSession(accessor: ServicesAccessor, sessionResource: URI): Promise<void> | void;
 }
 
 class SubmitFeedbackAction extends AgentFeedbackEditorAction {
@@ -82,14 +85,14 @@ class SubmitFeedbackAction extends AgentFeedbackEditorAction {
 				id: Menus.AgentFeedbackEditorContent,
 				group: 'a_submit',
 				order: 0,
-				when: ContextKeyExpr.and(ChatContextKeys.enabled, hasUnsubmittedAgentFeedback),
+				when: ContextKeyExpr.and(ChatContextKeys.enabled, hasSessionAgentFeedback),
 			},
 		});
 	}
 
-	override async runWithSession(accessor: ServicesAccessor, sessionResource: URI): Promise<boolean> {
+	override async runWithSession(accessor: ServicesAccessor, sessionResource: URI): Promise<void> {
 		const agentFeedbackService = accessor.get(IAgentFeedbackService);
-		return agentFeedbackService.submitFeedback(sessionResource);
+		await agentFeedbackService.submitFeedback(sessionResource);
 	}
 }
 
@@ -119,6 +122,7 @@ class NavigateFeedbackAction extends AgentFeedbackEditorAction {
 		const comments = getSessionEditorComments(
 			sessionResource,
 			agentFeedbackService.getFeedback(sessionResource),
+			codeReviewService.getReviewState(sessionResource).get(),
 			codeReviewService.getPRReviewState(sessionResource).get(),
 		);
 
@@ -145,7 +149,7 @@ class ClearAllFeedbackAction extends AgentFeedbackEditorAction {
 				id: Menus.AgentFeedbackEditorContent,
 				group: 'a_submit',
 				order: 1,
-				when: ContextKeyExpr.and(ChatContextKeys.enabled, hasUnsubmittedAgentFeedback),
+				when: ContextKeyExpr.and(ChatContextKeys.enabled, hasSessionAgentFeedback),
 			},
 		});
 	}
@@ -171,11 +175,17 @@ class SubmitActiveSessionFeedbackAction extends Action2 {
 	}
 
 	override async run(accessor: ServicesAccessor): Promise<void> {
+		const sessionManagementService = accessor.get(ISessionsManagementService);
 		const agentFeedbackService = accessor.get(IAgentFeedbackService);
 
-		const sessionResource = agentFeedbackService.activeFeedbackSessionResource.get();
-		const hasAcceptedFeedback = agentFeedbackService.getFeedback(sessionResource).some(item => item.state === AgentFeedbackState.Accepted);
-		if (!hasAcceptedFeedback) {
+		const activeSession = sessionManagementService.activeSession.get();
+		if (!activeSession) {
+			return;
+		}
+
+		const sessionResource = activeSession.resource;
+		const feedbackItems = agentFeedbackService.getFeedback(sessionResource);
+		if (feedbackItems.length === 0) {
 			return;
 		}
 

@@ -36,10 +36,6 @@ export interface IJSONValidation {
 	url: string;
 }
 
-export interface IJSONValidationRegistry {
-	url: string;
-}
-
 export interface IKeyBinding {
 	command: string;
 	key: string;
@@ -218,7 +214,6 @@ export interface IExtensionContributions {
 	debuggers?: IDebugger[];
 	grammars?: IGrammar[];
 	jsonValidation?: IJSONValidation[];
-	jsonValidationRegistry?: IJSONValidationRegistry[];
 	keybindings?: IKeyBinding[];
 	languages?: ILanguage[];
 	menus?: { [context: string]: IMenu[] };
@@ -511,16 +506,9 @@ export class ExtensionError extends Error {
 	readonly extension: ExtensionIdentifier;
 
 	constructor(extensionIdentifier: ExtensionIdentifier, cause: Error, message?: string) {
-		const detail = message && cause?.message ? `${message}: ${cause.message}` : (message ?? cause?.message);
-		super(`Error in extension ${ExtensionIdentifier.toKey(extensionIdentifier)}: ${detail}`, { cause });
+		super(`Error in extension ${ExtensionIdentifier.toKey(extensionIdentifier)}: ${message ?? cause.message}`, { cause });
 		this.name = 'ExtensionError';
 		this.extension = extensionIdentifier;
-		// Adopt the underlying cause's stack so error telemetry buckets by the real
-		// failure site inside the extension instead of the generic event-dispatch
-		// frames. Extension attribution relies on `this.extension`, not this stack.
-		if (cause?.stack) {
-			this.stack = cause.stack;
-		}
 	}
 }
 
@@ -557,6 +545,13 @@ export function isResolverExtension(manifest: IExtensionManifest, remoteAuthorit
 		return !!manifest.activationEvents?.includes(activationEvent);
 	}
 	return false;
+}
+
+export function parseApiProposals(enabledApiProposals: string[]): { proposalName: string; version?: number }[] {
+	return enabledApiProposals.map(proposal => {
+		const [proposalName, version] = proposal.split('@');
+		return { proposalName, version: version ? parseInt(version) : undefined };
+	});
 }
 
 export function parseEnabledApiProposalNames(enabledApiProposals: string[]): string[] {
