@@ -1,0 +1,75 @@
+name: Install npm package into repo folder
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: npm package to install
+        required: true
+        default: lodash
+      package_version:
+        description: Optional version (for example 4.17.21)
+        required: false
+        default: ""
+      working_directory:
+        description: Folder that contains package.json
+        required: true
+        default: environment/repo
+
+jobs:
+  install-and-commit:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install package
+        working-directory: ${{ github.event.inputs.working_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f package.json ]; then
+            echo "No package.json found in $PWD"
+            exit 1
+          fi
+
+          pkg="${{ github.event.inputs.package_name }}"
+          if [ -n "${{ github.event.inputs.package_version }}" ]; then
+            pkg="${pkg}@${{ github.event.inputs.package_version }}"
+          fi
+
+          npm install --no-save --ignore-scripts "$pkg"
+
+      - name: Commit node_modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${{ github.event.inputs.working_directory }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ ! -d node_modules ]; then
+            echo "node_modules was not created."
+            exit 1
+          fi
+
+          git add -f node_modules
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore: add node_modules for ${{ github.event.inputs.package_name }}"
+          git push origin HEAD:main
