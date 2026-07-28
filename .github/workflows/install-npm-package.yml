@@ -11,10 +11,6 @@ on:
         description: Optional version (for example 4.17.21)
         required: false
         default: ""
-      working_directory:
-        description: Folder that contains package.json
-        required: true
-        default: environment/repo
 
 jobs:
   install-and-commit:
@@ -27,21 +23,30 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          submodules: recursive
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Install package
-        working-directory: ${{ github.event.inputs.working_directory }}
+      - name: Install package in environment/repo
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -f package.json ]; then
-            echo "No package.json found in $PWD"
+          target_dir="$GITHUB_WORKSPACE/environment/repo"
+
+          if [ ! -d "$target_dir" ]; then
+            echo "Target directory not found: $target_dir"
             exit 1
           fi
+
+          if [ ! -f "$target_dir/package.json" ]; then
+            echo "No package.json found in $target_dir"
+            exit 1
+          fi
+
+          cd "$target_dir"
 
           pkg="${{ github.event.inputs.package_name }}"
           if [ -n "${{ github.event.inputs.package_version }}" ]; then
@@ -54,7 +59,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd "${{ github.event.inputs.working_directory }}"
+          target_dir="$GITHUB_WORKSPACE/environment/repo"
+          cd "$target_dir"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
